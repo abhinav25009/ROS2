@@ -1025,7 +1025,7 @@ class AutonomousNavigator(Node):
             print(f"   Planning with 2.5D multi-layer planner (3D data: {self.octomap_3d.num_voxels} voxels)...")
             self.octomap_3d.debug_summary()
             try:
-                planner = MultiLayerPlanner(self.occupancy_grid, self.octomap_3d,
+                planner = MultiLayerPlanner(self._grid_for_goal(), self.octomap_3d,
                                             safety_margin=self.SAFETY_MARGIN, unknown_penalty=50.0)
                 # Use standard A* (dense path) instead of Theta* (sparse path)
                 gz = msg.pose.position.z
@@ -1041,6 +1041,8 @@ class AutonomousNavigator(Node):
                 print(f"   ⚠️  2.5D planner failed ({e}), falling back to 2D...")
                 path = None
 
+        if path:                                               # AHPPA-S28m
+            path = self._s28m_storey_fix(path)
         if path is None and not self._fallback_ok(g_layer):
             print("   ❌ No 2.5D path, and the 2D fallback is refused above the ground floor. "
                   "Hovering.")
@@ -1665,13 +1667,20 @@ class AutonomousNavigator(Node):
             return planner.plan(sx, sy, gx, gy, start_layer=sl, goal_layer=gl)
         z0, z1 = Z_LAYERS[sl], Z_LAYERS[gl]
         lo, hi = min(z0, z1) - DRONE_CLEARANCE, max(z0, z1) + DRONE_CLEARANCE
+
+        def _vz_ok(x, y):                                   # AHPPA-S28k: a straight climb/descent that
+            vz = getattr(_ahppa, 'VZONES', None) if _ahppa is not None else None   # crosses a slab layer
+            sl_idx = getattr(_ahppa, 'SLAB_IDX', ()) if _ahppa is not None else ()  # only inside a zone
+            if not vz or not any(min(sl, gl) < i < max(sl, gl) for i in sl_idx):
+                return True
+            return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in vz)
         try:
-            if gl > sl and self.octomap_3d.is_column_clear(sx, sy, lo, hi, xy_radius=0.4):
+            if gl > sl and _vz_ok(sx, sy) and self.octomap_3d.is_column_clear(sx, sy, lo, hi, xy_radius=0.4):
                 leg = planner.plan(sx, sy, gx, gy, start_layer=gl, goal_layer=gl)
                 if leg and math.hypot(leg[0][0] - sx, leg[0][1] - sy) < 0.25:
                     print(f"   climb first: {z0:.1f} -> {z1:.1f} m at the start, then level")
                     return [(sx, sy, z0)] + [tuple(p) for p in leg]
-            elif gl < sl and self.octomap_3d.is_column_clear(gx, gy, lo, hi, xy_radius=0.4):
+            elif gl < sl and _vz_ok(gx, gy) and self.octomap_3d.is_column_clear(gx, gy, lo, hi, xy_radius=0.4):
                 leg = planner.plan(sx, sy, gx, gy, start_layer=sl, goal_layer=sl)
                 if leg and math.hypot(leg[-1][0] - gx, leg[-1][1] - gy) < 0.25:
                     print(f"   descend last: level at {z0:.1f} m, then {z0:.1f} -> {z1:.1f} m at the goal")
@@ -1679,6 +1688,53 @@ class AutonomousNavigator(Node):
         except Exception as e:
             print(f"   (vertical-leg planning failed: {e}; using layered transitions)")
         return planner.plan(sx, sy, gx, gy, start_layer=sl, goal_layer=gl)
+
+    def _s28m_storey_fix(self, path):
+        """AHPPA-S28m: a slab may only be crossed inside a vertical zone (atrium). Planners
+        that shortcut waypoints can turn 'fly to the atrium, then climb' into one diagonal
+        that passes slab height outside it, and portfolio ESCAPE can pick a layer under the
+        slab the drone stands above. Repair a diagonal whose climb end (or descent start)
+        is in a zone into level-then-vertical; reject (None) what cannot be repaired."""
+        vz = getattr(_ahppa, 'VZONES', None) if _ahppa is not None else None
+        if not vz or not path:
+            return path
+        def in_slab(z):
+            k = round(z / 3.2)
+            return k >= 1 and 3.2 * k - 0.35 <= z <= 3.2 * k + 0.1
+        def inz(x, y):
+            return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in vz)
+        def bad(a, b):
+            if abs(b[2] - a[2]) < 1e-6:
+                return False
+            n = max(1, int(math.ceil(math.dist(a, b) / 0.05)))
+            for i in range(n + 1):
+                f = i / n
+                q = [a[j] + f * (b[j] - a[j]) for j in range(3)]
+                if in_slab(q[2]) and not inz(q[0], q[1]):
+                    return True
+            return False
+        out = []
+        prev = tuple(float(v) for v in self.gz_pos[:3])
+        fixed = 0
+        for p in path:
+            cur = (float(p[0]), float(p[1]), float(p[2]))
+            if bad(prev, cur):
+                if cur[2] > prev[2] and inz(cur[0], cur[1]):
+                    mid = (cur[0], cur[1], prev[2])          # level to the zone, then climb
+                elif cur[2] < prev[2] and inz(prev[0], prev[1]):
+                    mid = (prev[0], prev[1], cur[2])         # descend in the zone, then level
+                else:
+                    mid = None
+                if mid is None or bad(prev, mid) or bad(mid, cur):
+                    print(f"  🚫 [S28m] path rejected: crosses a slab outside the atrium "
+                          f"({prev[0]:.1f},{prev[1]:.1f},{prev[2]:.1f}) -> ({cur[0]:.1f},{cur[1]:.1f},{cur[2]:.1f})")
+                    return None
+                out.append(mid); fixed += 1
+            out.append(cur)
+            prev = cur
+        if fixed:
+            print(f"  🔧 [S28m] {fixed} slab crossing(s) moved inside the atrium")
+        return out
 
     def _fallback_ok(self, goal_layer):
         """The 2D fallback plans at ALTITUDE (1.8 m) on the PROJECTED map, which
@@ -1911,6 +1967,31 @@ class AutonomousNavigator(Node):
         _ahppa.report_stuck(x, y, hx / n, hy / n, source='press')
         self._replan()
         return True
+
+    def _grid_for_goal(self, gxy=None, pad=1.5):
+        """AHPPA-S28j: the occupancy grid, grown with unknown cells (-1) to hold the goal plus pad.
+        The map only covers what the cameras have seen; a goal beyond it (a room behind a door not yet
+        seen) left only a sliver of the doorway inside the grid, so no route existed (S28 tests)."""
+        g = self.occupancy_grid
+        gxy = gxy if gxy is not None else self.goal_xy
+        if g is None or gxy is None or os.environ.get('AHPPA_GRID_PAD', '1') == '0':
+            return g
+        i = g.info; r = i.resolution; ox, oy = i.origin.position.x, i.origin.position.y
+        x0, y0 = min(ox, gxy[0] - pad), min(oy, gxy[1] - pad)
+        x1, y1 = max(ox + i.width * r, gxy[0] + pad), max(oy + i.height * r, gxy[1] + pad)
+        if x0 >= ox and y0 >= oy and x1 <= ox + i.width * r and y1 <= oy + i.height * r:
+            return g
+        c0, r0 = int(math.ceil((ox - x0) / r)), int(math.ceil((oy - y0) / r))
+        W = c0 + i.width + int(math.ceil((x1 - (ox + i.width * r)) / r))
+        H = r0 + i.height + int(math.ceil((y1 - (oy + i.height * r)) / r))
+        data = np.full((H, W), -1, dtype=np.int8)
+        data[r0:r0 + i.height, c0:c0 + i.width] = np.asarray(g.data, dtype=np.int8).reshape(i.height, i.width)
+        m = OccupancyGrid(); m.header = g.header; m.info = g.info.__class__()
+        m.info.resolution = r; m.info.width, m.info.height = W, H
+        m.info.origin.position.x, m.info.origin.position.y = ox - c0 * r, oy - r0 * r
+        m.info.origin.position.z = i.origin.position.z; m.info.origin.orientation = i.origin.orientation
+        m.data = data.ravel().tolist()
+        return m
 
     # AHPPA-S28: people-aware layer (see stage28_code/patch_s28.py and ahppa/people.py)
     PEOPLE_ON = os.environ.get('AHPPA_PEOPLE', '0') == '1'
@@ -2154,7 +2235,7 @@ class AutonomousNavigator(Node):
     RP_AGE = float(os.environ.get('AHPPA_REPROBE_AGE', '20'))
 
     def _rp_plan(self):
-        planner = MultiLayerPlanner(self.occupancy_grid, self.octomap_3d,
+        planner = MultiLayerPlanner(self._grid_for_goal(), self.octomap_3d,
                                     safety_margin=self.SAFETY_MARGIN, unknown_penalty=50.0)
         self._rp_planner = planner                                               # AHPPA-S21e
         return self._plan_layers(planner, self.gz_pos[0], self.gz_pos[1], layer_for_z(self.gz_pos[2]),
@@ -2168,7 +2249,9 @@ class AutonomousNavigator(Node):
         a = self._rp
         if a is None or self.gz_pos is None or not a.get('near'):
             return False
-        z = float(self.hold_alt) if getattr(self, 'hold_alt', None) is not None else float(self.gz_pos[2])
+        z = float(self.gz_pos[2])                     # AHPPA-S28o: hold_alt can be stale (1.8 m from the
+        if getattr(self, 'hold_alt', None) is not None and abs(float(self.hold_alt) - z) < 0.6:   # ground floor)
+            z = float(self.hold_alt)
         self.waypoints = densify_path([(float(self.gz_pos[0]), float(self.gz_pos[1]), z), (a['tx'], a['ty'], z)])
         self.wp_idx = 0
         return True
@@ -2330,7 +2413,9 @@ class AutonomousNavigator(Node):
         a = self._dv_active
         if a is None or self.gz_pos is None or not a.get('near'):
             return False
-        z = float(self.hold_alt) if getattr(self, 'hold_alt', None) is not None else float(self.gz_pos[2])
+        z = float(self.gz_pos[2])                     # AHPPA-S28o: hold_alt can be stale (1.8 m from the
+        if getattr(self, 'hold_alt', None) is not None and abs(float(self.hold_alt) - z) < 0.6:   # ground floor)
+            z = float(self.hold_alt)
         self.waypoints = densify_path([(float(self.gz_pos[0]), float(self.gz_pos[1]), z), (a['tx'], a['ty'], z)])
         self.wp_idx = 0
         return True
@@ -2804,17 +2889,36 @@ class AutonomousNavigator(Node):
         # Try 2.5D replan first
         if self.octomap_3d.is_ready:
             try:
-                planner = MultiLayerPlanner(self.occupancy_grid, self.octomap_3d,
+                planner = MultiLayerPlanner(self._grid_for_goal(), self.octomap_3d,
                                             safety_margin=self.SAFETY_MARGIN, unknown_penalty=50.0)
                 # Use standard A* (dense path) instead of Theta* (sparse path)
                 path = self._plan_layers(planner, self.gz_pos[0], self.gz_pos[1],
                                          layer_for_z(self.gz_pos[2]),
                                          self.goal_xy[0], self.goal_xy[1], self.goal_layer)
                 self._viz_kind = getattr(planner, 'last_memory', None)
-            except Exception:
+            except Exception as e:                                        # AHPPA-S28i: never silent
+                import traceback
+                print(f"  ❗ 2.5D planning raised {type(e).__name__}: {e}")
+                traceback.print_exc(limit=4, file=sys.stdout)
                 path = None
+            if not path and os.environ.get('AHPPA_DUMP_NOPATH') and 'planner' in locals():   # AHPPA-S28i
+                try:
+                    d = os.environ.get('AHPPA_LOG_DIR', '/tmp')
+                    k = getattr(self, '_dump_n', 0); self._dump_n = k + 1
+                    np.savez_compressed(os.path.join(d, f'nopath_{k:02d}.npz'),
+                                        grids=np.asarray(planner._grids if hasattr(planner, '_grids') else planner.layer_grids, dtype=bool),
+                                        origin=np.array([planner.origin_x, planner.origin_y]), res=planner.resolution,
+                                        start=np.array(self.gz_pos[:3], dtype=float), goal=np.array([self.goal_xy[0], self.goal_xy[1], -1 if self.goal_layer is None else self.goal_layer]),
+                                        zlayers=np.array(Z_LAYERS),
+                                        vox=np.asarray(getattr(self.octomap_3d, 'voxel_centers', np.zeros((0, 3))))[::1],
+                                        mem=np.asarray(self.octomap_3d.memory_only_mask() if hasattr(self.octomap_3d, 'memory_only_mask') else np.zeros(0, bool)))
+                    print(f"  💾 no-path map saved: nopath_{k:02d}.npz")
+                except Exception as e2:
+                    print(f"  (no-path dump failed: {e2})")
 
         # Fallback to 2D - ground floor only
+        if path:                                               # AHPPA-S28m
+            path = self._s28m_storey_fix(path)
         if path is None and not self._fallback_ok(self.goal_layer):
             print("  ❌ Replan: no 2.5D path; 2D fallback refused above the ground floor.")
         elif path is None:
@@ -2850,6 +2954,8 @@ class AutonomousNavigator(Node):
                 r['n'] += 1
                 r['until'] = now + self.RETRY_EVERY_S
                 self._retry = r
+                if r['n'] == 2:
+                    self._s28l_clear_storey(now)          # AHPPA-S28l
                 self.waypoints = []
                 print(f"  ⏳ No path yet — hovering, retry #{r['n']} in {self.RETRY_EVERY_S:.0f} s "
                       f"(gives up after {self.RETRY_WINDOW_S:.0f} s)")
@@ -2864,6 +2970,40 @@ class AutonomousNavigator(Node):
             self._set_state('READY')
 
     # ── Takeoff ───────────────────────────────────────────────────────────────
+
+    # -- AHPPA-S28l: drift-stale map refresh -----------------------------------
+    def _s28l_clear_storey(self, now):
+        """No path after retries: the map holds walls placed by an older, drifted pose
+        estimate (VIO drift reaches ~1 m and a few degrees by the top floor), so the same
+        wall appears twice and doors/corridors close. Ask octomap_server to clear this
+        storey near the drone and forget stored voxels; the 360 rig re-maps it from the
+        current estimate within a second. Contact memory (glass) is kept separately."""
+        if os.environ.get('AHPPA_NOPATH_CLEAR', '0') != '1':
+            return
+        if now - getattr(self, '_s28l_t', -1e9) < float(os.environ.get('AHPPA_NOPATH_CLEAR_GAP_S', '40')):
+            return
+        self._s28l_t = now
+        try:
+            from octomap_msgs.srv import BoundingBoxQuery
+            from geometry_msgs.msg import Point
+            if getattr(self, '_s28l_cli', None) is None:
+                self._s28l_cli = self.create_client(BoundingBoxQuery, os.environ.get(
+                    'AHPPA_OCTOMAP_CLEAR_SRV', '/octomap_server/clear_bbox'))
+            x, y, z = (float(v) for v in self.gz_pos[:3])
+            fz = 3.2 * math.floor((z + 0.2) / 3.2)
+            R = float(os.environ.get('AHPPA_NOPATH_CLEAR_R', '10'))
+            req = BoundingBoxQuery.Request()
+            req.min = Point(x=x - R, y=y - R, z=fz + 0.05)
+            req.max = Point(x=x + R, y=y + R, z=fz + 3.15)
+            if not self._s28l_cli.service_is_ready():
+                print("  🧽 [S28l] clear_bbx service not available")
+                return
+            self._s28l_cli.call_async(req)
+            n = self.octomap_3d.drop_memory()
+            print(f"  🧽 [S28l] no path: cleared storey z {fz + 0.05:.1f}-{fz + 3.15:.1f} within {R:.0f} m "
+                  f"and {n} stored voxels; re-mapping from the current pose")
+        except Exception as e:
+            print(f"  🧽 [S28l] clear failed: {e}")
 
     def _takeoff(self):
         print("  🚀 Takeoff sequence starting...")
@@ -2916,7 +3056,40 @@ class AutonomousNavigator(Node):
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         self.offboard_pub.publish(msg)
 
+    def _s28n_floor_clamp(self, z_ned):
+        """AHPPA-S28n: outside a vertical zone (atrium) the drone cannot change storey, so no
+        setpoint may take it below this storey's floor + 0.9 m. The storey is updated only
+        while the drone is inside a zone (or still on the ground floor). Guards every
+        behaviour that sends setpoints (planner paths, yield, escape, press), not just paths."""
+        vz = getattr(_ahppa, 'VZONES', None) if _ahppa is not None else None
+        if not vz or os.environ.get('AHPPA_STOREY_FLOOR', '1') != '1':
+            return z_ned
+        try:
+            x, y, zc = (float(v) for v in self.gz_pos[:3])
+        except Exception:
+            return z_ned
+        inz = any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in vz)
+        top = int(os.environ.get('AHPPA_TOP_STOREY', '2'))      # never above the top floor
+        st = min(max(int(math.floor((zc + 0.2) / 3.2)), 0), top)
+        cur = getattr(self, '_s28n_storey', None)
+        if cur is None or inz:                                # storey changes only in a zone
+            self._s28n_storey = cur = st
+        if cur <= 0 or inz:
+            return z_ned
+        lo = 3.2 * cur + float(os.environ.get('AHPPA_STOREY_MIN_AGL', '1.4'))   # above glass balustrades (1.1 m)
+        if -float(z_ned) < lo:
+            t = time.time()
+            if t - getattr(self, '_s28n_said', 0) > 5:
+                self._s28n_said = t
+                import inspect
+                fr = inspect.stack()[2]
+                print(f"  🛑 [S28n] setpoint {-float(z_ned):.2f} m below storey {cur} minimum "
+                      f"({lo:.2f} m) outside the atrium - clamped (from {fr.function}:{fr.lineno})")
+            return -lo
+        return z_ned
+
     def _send_position(self, x, y, z, yaw=0.0):
+        z = self._s28n_floor_clamp(z)                         # AHPPA-S28n
         msg = TrajectorySetpoint()
         msg.position = [float(x), float(y), float(z)]
         msg.yaw = float(yaw)
