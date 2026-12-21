@@ -908,6 +908,7 @@ class AutonomousNavigator(Node):
 
         # ── Control timer: 20 Hz ──
         self.create_timer(0.05, self.control_loop)
+        self._s28q_start()                                    # AHPPA-S28q: setpoint keep-alive
 
         # ── Demo overlay (AHPPA_VIZ=1): drone, trail, unseen obstacles and the
         #    contact memory as RViz markers. Display only: nothing here feeds
@@ -2957,6 +2958,7 @@ class AutonomousNavigator(Node):
                 if r['n'] == 2:
                     self._s28l_clear_storey(now)          # AHPPA-S28l
                 self.waypoints = []
+                self.hold_alt = float(self.gz_pos[2])        # AHPPA-S28p: hover where we are, not at a stale altitude
                 print(f"  ⏳ No path yet — hovering, retry #{r['n']} in {self.RETRY_EVERY_S:.0f} s "
                       f"(gives up after {self.RETRY_WINDOW_S:.0f} s)")
                 self._set_state('RETRY_WAIT')
@@ -3046,6 +3048,36 @@ class AutonomousNavigator(Node):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
+    def _s28q_start(self):
+        """AHPPA-S28q: the node is single-threaded, so a long replan (the people ladder can run
+        three planners of 7-16 s each) stops all setpoints; PX4 then trips the offboard-loss
+        failsafe and lands. A daemon thread re-sends the heartbeat and the last setpoint
+        whenever the control loop has been silent for 0.4 s, so the drone holds still while
+        the planner thinks."""
+        self._s28q_last = None
+        if os.environ.get('AHPPA_KEEPALIVE', '1') != '1':
+            return
+        import threading
+        self._s28q_n = 0
+        def run():
+            while rclpy.ok():
+                time.sleep(0.1)
+                last = self._s28q_last
+                if last is None or time.monotonic() - last[0] < 0.4:
+                    continue
+                try:
+                    ts = int(self.get_clock().now().nanoseconds / 1000)
+                    hb = OffboardControlMode(); hb.position = True; hb.timestamp = ts
+                    self.offboard_pub.publish(hb)
+                    m = last[1]; m.timestamp = ts
+                    self.setpoint_pub.publish(m)
+                    self._s28q_n += 1
+                    if self._s28q_n in (1, 50) or self._s28q_n % 600 == 0:
+                        print(f"  💓 [S28q] control loop busy - holding last setpoint ({self._s28q_n} keep-alives)")
+                except Exception:
+                    pass
+        threading.Thread(target=run, daemon=True).start()
+
     def _heartbeat(self):
         msg = OffboardControlMode()
         msg.position = True
@@ -3072,7 +3104,8 @@ class AutonomousNavigator(Node):
         top = int(os.environ.get('AHPPA_TOP_STOREY', '2'))      # never above the top floor
         st = min(max(int(math.floor((zc + 0.2) / 3.2)), 0), top)
         cur = getattr(self, '_s28n_storey', None)
-        if cur is None or inz:                                # storey changes only in a zone
+        mid = 3.2 * st + 1.0 <= zc <= 3.2 * st + 2.6               # AHPPA-S28p: clearly inside storey st
+        if cur is None or inz or mid:                         # (not near a slab, where noise could mislead)
             self._s28n_storey = cur = st
         if cur <= 0 or inz:
             return z_ned
@@ -3106,6 +3139,7 @@ class AutonomousNavigator(Node):
                 self.setpoint_pub.publish(q.popleft()[1])
             return
         self.setpoint_pub.publish(msg)
+        self._s28q_last = (time.monotonic(), msg)               # AHPPA-S28q
 
     def _send_command(self, cmd_id, param1=0.0, param2=0.0):
         msg = VehicleCommand()
