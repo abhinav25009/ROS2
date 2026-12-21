@@ -6,7 +6,8 @@
 # (autopilot over uXRCE-DDS, or SITL); camera drivers publish the 360 depth clouds.
 FROM ros:humble-ros-base-jammy AS base
 ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
       python3-numpy python3-scipy python3-pytest python3-colcon-common-extensions git \
       ros-humble-octomap-server ros-humble-sensor-msgs-py ros-humble-tf2-ros \
       ros-humble-visualization-msgs ros-humble-nav-msgs \

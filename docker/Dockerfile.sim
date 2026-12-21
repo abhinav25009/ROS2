@@ -10,7 +10,8 @@ FROM ros:humble-ros-base-jammy
 ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1 \
     GZ_EGL=1 GZ_SOFT=1 PX4_DIR=/opt/PX4-Autopilot AHPPA_LOGS=/root/flight_logs
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
       curl gnupg lsb-release git tmux build-essential cmake python3-pip python3-numpy python3-scipy \
       python3-colcon-common-extensions libegl1 libgl1-mesa-dri mesa-utils \
     && curl -sSL https://packages.osrfoundation.org/gazebo.gpg -o /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg \
