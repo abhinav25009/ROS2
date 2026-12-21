@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- x500_depth_360 plus a light cage ring (r 0.44 m, 12 cm tall) around the rotor plane.
+     Rotor tips reach ~0.39 m, so contacts land on the cage, not the propellers. -->
+<sdf version="1.9">
+  <model name="x500_depth_360_cage">
+    <include merge="true">
+      <uri>model://x500_depth_360</uri>
+    </include>
+    <link name="cage_link">
+      <pose relative_to="base_link">0 0 0.06 0 0 0</pose>
+      <inertial>
+        <mass>0.15</mass>
+        <inertia><ixx>0.0075</ixx><iyy>0.0075</iyy><izz>0.0145</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+      </inertial>
+      <collision name="cage_collision">
+        <geometry><cylinder><radius>0.44</radius><length>0.12</length></cylinder></geometry>
+        <surface>
+          <friction><ode><mu>0.1</mu><mu2>0.1</mu2></ode></friction>
+          <bounce><restitution_coefficient>0.2</restitution_coefficient><threshold>0.05</threshold></bounce>
+        </surface>
+      </collision>
+      <visual name="cage_visual">
+        <geometry><cylinder><radius>0.44</radius><length>0.12</length></cylinder></geometry>
+        <material><ambient>0.2 0.6 0.3 0.25</ambient><diffuse>0.2 0.6 0.3 0.25</diffuse></material>
+        <transparency>0.75</transparency>
+      </visual>
+    </link>
+    <joint name="CageJoint" type="fixed">
+      <parent>base_link</parent>
+      <child>cage_link</child>
+    </joint>
+  </model>
+</sdf>

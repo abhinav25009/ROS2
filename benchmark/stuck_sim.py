@@ -296,7 +296,7 @@ def mk_planners(w):
     return pl
 
 
-def fly(w, plan_fn, sx, sy, gx, gy, memory, fast=False, real=False, bump=False):
+def fly(w, plan_fn, sx, sy, gx, gy, memory, fast=False, real=False, bump=False, remember=True, recover=True):
     z0 = P.Z_LAYERS[M.FLY_LAYER]
     x, y, z = sx, sy, z0
     t_ref = [0.0]
@@ -364,15 +364,16 @@ def fly(w, plan_fn, sx, sy, gx, gy, memory, fast=False, real=False, bump=False):
                 first_contact = t
             n = math.hypot(*bumped) or 1.0
             ux, uy = bumped[0] / n, bumped[1] / n
-            if real:                                 # impact detected: remember, back off, hold
+            if real and remember:                    # impact detected: remember the contact
                 report(x, y, ux, uy, source='impact')
+            if real:
                 if first_trip is None:
                     first_trip = t
                 events += 1
             bx, by = x - ux * BOUNCE_M, y - uy * BOUNCE_M
             if not w.collided(bx, by, z):
                 x, y = bx, by
-            hold = RECOVER_S if real else SETTLE_S
+            hold = RECOVER_S if (real and recover) else SETTLE_S
             if real:
                 w.escape, need, hist = True, True, []
                 P.WATCHDOG.reset()                   # the hold is a commanded hover
@@ -513,9 +514,12 @@ def main():
             for k in range(len(names)):
                 nm = names[(k + mi) % len(names)]
                 w.rng = np.random.default_rng(1000 * mi + 7)     # same ghost luck for every planner
-                real = nm in ('v3i', 'v31')
-                r = fly(w, pl[nm], sx, sy, gx, gy, memory=nm in ('v3', 'v3f') or real,
-                        fast=(nm == 'v3f') or (real and not a.bump), real=real, bump=a.bump)
+                # ablation: r31 = v3.1 reaction only (no memory), m31 = memory only (no hold)
+                real = nm in ('v3i', 'v31', 'r31', 'm31')
+                fn = pl['v31'] if nm in ('r31', 'm31') else pl[nm]
+                r = fly(w, fn, sx, sy, gx, gy, memory=nm in ('v3', 'v3f') or (real and nm != 'r31'),
+                        fast=(nm == 'v3f') or (real and not a.bump), real=real, bump=a.bump,
+                        remember=nm != 'r31', recover=nm != 'm31')
                 wr.writerow(dict(scenario=name, mid=mi, planner=nm, oracle=round(orc, 2), **r))
                 line.append(f"{nm} {r['outcome'][:4]} {r['time_s']:5.1f}s c{r['contact_s']:.0f} b{r['bumps']} t{r['trips']}+{r['fast_events']}")
             f.flush()

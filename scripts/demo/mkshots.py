@@ -24,7 +24,7 @@ V['glass_test']=('OUR',[look((-2.1,-1.9,2.5),(6,2.5,0.8)), look((10.5,6.5,2.6),(
 V['indoor_10x8x3']=('OUR',[look((-4.6,-3.6,2.7),(1,0.5,0.6))])
 out=[]
 for name,(kind,views) in V.items():
-    src = f"$HOME/world-collection/worlds/{name}/{name}.sdf" if kind=='COL' else f"$HOME/Indoor-Drone-Navigation/worlds/{name}.sdf"
+    src = f"$HOME/world-collection/worlds/{name}/{name}.sdf" if kind=='COL' else os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'worlds', f"{name}.sdf")
     vs=';'.join(f"{c[0]:.2f} {c[1]:.2f} {c[2]:.2f} {e[0]:.3f} {e[1]:.3f} {e[2]:.3f}|{q[0]:.4f} {q[1]:.4f} {q[2]:.4f} {q[3]:.4f}" for c,e,q in views)
     out.append(f"{name}\t{src}\t{vs}")
 open('views.tsv','w').write('\n'.join(out)+'\n'); print(open('views.tsv').read())

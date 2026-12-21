@@ -148,7 +148,30 @@ class OctoMap3DQuery:
         keep = self._mem_codes[(self._mem_hits >= self.MEMORY_MIN_HITS)]
         merged = np.union1d(cur, keep)
         self.remembered_only = int(len(merged) - len(cur))
+        self._last_cur = cur                     # AHPPA-S13
         return self._decode(merged)
+
+    def memory_only_mask(self):
+        """AHPPA-S13: True for voxel_centers rows kept only by memory."""
+        if self.voxel_centers is None or getattr(self, '_last_cur', None) is None:
+            return None
+        keys = np.floor(self.voxel_centers / self.resolution + 1e-6).astype(np.int64)
+        return ~np.isin(self._encode(keys), self._last_cur)
+
+    def drop_memory(self):
+        """AHPPA-S13: forget remembered voxels; keep only the last rebuild's own. Returns how many went."""
+        m = self.memory_only_mask()
+        self._mem_codes = np.empty(0, np.int64)
+        self._mem_hits = np.empty(0, np.int32)
+        self._mem_last = np.empty(0, np.float64)
+        if m is None or not m.any():
+            return 0
+        n = int(m.sum())
+        self.voxel_centers = self.voxel_centers[~m]
+        keys = np.floor(self.voxel_centers / self.resolution + 1e-6).astype(np.int64)
+        self.occupied_set = set(map(tuple, keys.tolist()))
+        self.remembered_only = 0
+        return n
 
     def _parse_pc2(self, msg):
         """

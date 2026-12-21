@@ -237,6 +237,7 @@ clock = [100.0]
 n = bare_nav()
 n._now = lambda: clock[0]
 n._stuck_hist, n._stuck_wps = [], None
+n.octomap_3d = SimpleNamespace(voxel_centers=None)   # no mapped voxel ahead: the stop is unexplained
 path = N.densify_path([(0.0, 0.0, 1.8), (6.0, 0.0, 1.8)])
 f = fly_ticks(n, path, [(1.0, 0.0, 1.8)] * 60)                         # pinned 3 s
 check('pinned: fires once the 1.5 s window is full', len(f) >= 1 and 28 <= f[0] <= 31, str(f))

@@ -1,6 +1,7 @@
 #!/bin/bash
 # goal.sh X Y Z  -> publish a 3D goal like RViz "Publish Point"; no args -> print drone pose
-source /opt/ros/humble/setup.bash
+. "${AHPPA_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/ahppa_env.sh"   # paths: AHPPA_HOME, PX4_DIR, AHPPA_LOGS, ...
+source "$ROS_SETUP"
 if [ $# -eq 3 ]; then
   ros2 topic pub --once /clicked_point geometry_msgs/msg/PointStamped \
     "{header: {frame_id: map}, point: {x: $1, y: $2, z: $3}}" >/dev/null && echo "goal sent ($1, $2, $3)"

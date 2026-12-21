@@ -1,0 +1,75 @@
+#!/bin/bash
+# ahppa - one entry point for the AHPPA indoor-navigation simulation. Works from any clone:
+# every path is worked out from this file's location (see scripts/ahppa_env.sh to override).
+#
+#   ./ahppa setup [--deps]          one-time: check/install dependencies, install the drone models
+#                                   into PX4, build PX4 SITL and px4_msgs  (--deps: also apt installs; needs sudo)
+#   ./ahppa check                   show what is installed and what is missing
+#   ./ahppa fly VARIANT [WORLD [X Y Z]] [--people]
+#                                   one hardware-mode flight (no GPS, drifting VIO) to goal X Y Z
+#                                   default WORLD glass_test, goal 8.0 0.0 1.8
+#   ./ahppa tower3 VARIANT [--people]
+#                                   the three-floor building: outside -> lobby -> top-floor pad
+#   ./ahppa stop                    stop every simulation process this tool started
+#   ./ahppa test                    planner self-tests (no simulator needed)
+#   ./ahppa env                     print the paths in use
+#
+# VARIANT: v2 | bumper | v31 | sonar | dv   (see README: "Variants")
+# Logs: $AHPPA_LOGS/<date_time>/ (nav.log, pose.csv, px4.log, ...); $AHPPA_LOGS/latest links the newest.
+set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/ahppa_env.sh"
+
+variant_env() {   # the exact settings of the reported variants (Stage 27)
+  local C="AHPPA_GOAL_NUDGE=1 AHPPA_SAFETY_MARGIN=0.55 AHPPA_BODY_R=0.44 AHPPA_GLASS_SENSOR=1 AHPPA_SAFETY=lite AHPPA_SEED=${AHPPA_SEED:-3001}"
+  local M="AHPPA_V3=1 AHPPA_V3_DEPART=1 AHPPA_V3_PRESS=1"
+  case "$1" in
+    v2)     echo "AHPPA_V2=1 $C" ;;
+    bumper) echo "$M AHPPA_BUMPER=1 $C" ;;
+    v31)    echo "$M $C" ;;
+    sonar)  echo "$M AHPPA_SONAR=1 AHPPA_SONAR_SLOW=1 $C" ;;
+    dv)     echo "$M AHPPA_BUMPER=1 AHPPA_DV=1 $C" ;;
+    *) echo "unknown variant '$1' (v2 | bumper | v31 | sonar | dv)" >&2; return 1 ;;
+  esac
+}
+PEOPLE_ENV="AHPPA_PEOPLE=1 AHPPA_PEOPLE_CLEAR_Z=1.4 AHPPA_NOPATH_FRESH=1 AHPPA_RETRY_WINDOW_S=120"
+
+need_built() {
+  local ok=1
+  [ -x "$PX4_DIR/build/px4_sitl_default/bin/px4" ] || { echo "PX4 SITL is not built in $PX4_DIR - run: ./ahppa setup" >&2; ok=0; }
+  [ -n "$PX4_MSGS_SETUP" ] || { echo "px4_msgs workspace not found - run: ./ahppa setup" >&2; ok=0; }
+  command -v tmux >/dev/null || { echo "tmux is missing - run: ./ahppa setup --deps" >&2; ok=0; }
+  [ $ok = 1 ]
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+  setup) exec bash "$AHPPA_HOME/scripts/setup.sh" "$@" ;;
+  check) exec bash "$AHPPA_HOME/scripts/setup.sh" --check ;;
+  env)
+    for v in AHPPA_HOME PX4_DIR AHPPA_LOGS ROS_SETUP PX4_MSGS_SETUP GZ_SETUP; do printf '%-15s %s\n' "$v" "${!v:-(none)}"; done ;;
+  test)
+    set +u; . "$ROS_SETUP"; set -u; cd "$AHPPA_HOME/planners"
+    rc=0; for t in ahppa/selftest_v3.py ahppa/selftest_portfolio.py; do r=$(python3 -W ignore "$t" 2>/dev/null | grep -E "ALL PASS|FAIL" | tail -1); echo "$t: ${r:-FAILED}"; case "$r" in *"ALL PASS"*) ;; *) rc=1 ;; esac; done; exit $rc ;;
+  fly)
+    V=${1:?variant}; shift; W=glass_test; G="8.0 0.0 1.8"; E=""
+    pos=()
+    for a in "$@"; do case "$a" in --people) E="$PEOPLE_ENV" ;; *) pos+=("$a") ;; esac; done
+    [ ${#pos[@]} -ge 1 ] && W=${pos[0]}
+    [ ${#pos[@]} -ge 4 ] && G="${pos[1]} ${pos[2]} ${pos[3]}"
+    need_built || exit 1
+    ENVS="$(variant_env "$V") WORLD=$W $E" || exit 1
+    exec bash "$AHPPA_FLIGHT/hw_flight.sh" "AHPPA-$V" "$ENVS" $G "${AHPPA_TIMEOUT:-600}" ;;
+  tower3)
+    V=${1:?variant}; shift; E=""
+    for a in "$@"; do [ "$a" = --people ] && E="$PEOPLE_ENV"; done
+    need_built || exit 1
+    ENVS="$(variant_env "$V") $E" || exit 1
+    exec bash "$AHPPA_FLIGHT/tower3_flight.sh" "T3-$V" "$ENVS" "${AHPPA_TIMEOUT:-1500}" ;;
+  stop)
+    # by PID, never pkill -f from a shell whose own command line matches
+    for p in $(pgrep -f "tower3_flight.sh|ov_flight_t3.sh|hw_flight.sh|fly2.sh|dyn_driver.py"); do [ "$p" != $$ ] && kill "$p" 2>/dev/null; done
+    setsid bash "$AHPPA_FLIGHT/stop.sh" >/dev/null 2>&1 < /dev/null
+    sleep 3; echo "left: $(pgrep -fc 'gz sim|bin/px4|dyn_driver') simulation processes" ;;
+  help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "unknown command '$cmd' - see ./ahppa help" >&2; exit 1 ;;
+esac

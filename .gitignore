@@ -35,3 +35,8 @@ IMPLEMENTATION_PLAN.md
 
 # macOS metadata
 ._*
+
+# AHPPA local build and run outputs
+.ws/
+flight_logs/
+*.pre_s28

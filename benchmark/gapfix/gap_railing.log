@@ -1,0 +1,61 @@
+/usr/lib/python3/dist-packages/scipy/__init__.py:146: UserWarning: A NumPy version >=1.17.3 and <1.25.0 is required for this version of SciPy (detected version 2.2.6
+  warnings.warn(f"A NumPy version >={np_minversion} and <{np_maxversion}"
+
+A module that was compiled using NumPy 1.x cannot be run in
+NumPy 2.2.6 as it may crash. To support both 1.x and 2.x
+versions of NumPy, modules must be compiled with NumPy 2.0.
+Some module may need to rebuild instead e.g. with 'pybind11>=2.12'.
+
+If you are a user of the module, the easiest solution will be to
+downgrade to 'numpy<2' or try to upgrade the affected module.
+We expect that some modules will need time to support NumPy 2.
+
+Traceback (most recent call last):  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/stuck_sim.py", line 64, in <module>
+    import mission_sim as S                                         # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/mission_sim.py", line 49, in <module>
+    import ahppa_multiworld as M                                   # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/ahppa_multiworld.py", line 61, in <module>
+    import portfolio as P                                         # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/portfolio.py", line 65, in <module>
+    from clearance_astar import ClearanceAStar                    # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/clearance_astar.py", line 34, in <module>
+    from edt import distance_transform_edt
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/edt.py", line 26, in <module>
+    from scipy.ndimage import distance_transform_edt as _scipy_edt
+  File "/usr/lib/python3/dist-packages/scipy/ndimage/__init__.py", line 151, in <module>
+    from ._filters import *  # noqa: F401 F403
+  File "/usr/lib/python3/dist-packages/scipy/ndimage/_filters.py", line 37, in <module>
+    from . import _nd_image
+AttributeError: _ARRAY_API not found
+
+railing: 30 missions
+  m00 v31 succ  45.5s c0 b3 t0+3
+  m01 v31 succ  30.1s c0 b2 t0+2
+  m02 v31 succ  35.9s c0 b3 t0+3
+  m03 v31 succ  34.2s c0 b2 t0+2
+  m04 v31 succ  37.1s c0 b3 t0+3
+  m05 v31 succ  43.2s c0 b4 t0+4
+  m06 v31 succ  40.1s c0 b3 t0+3
+  m07 v31 succ  28.7s c0 b2 t0+2
+  m08 v31 succ  31.5s c0 b2 t0+2
+  m09 v31 succ  49.9s c0 b4 t0+4
+  m10 v31 succ  28.4s c0 b2 t0+2
+  m11 v31 succ  39.2s c0 b3 t0+3
+  m12 v31 succ  26.7s c0 b2 t0+2
+  m13 v31 succ  43.8s c0 b4 t0+4
+  m14 v31 succ  43.7s c0 b3 t0+3
+  m15 v31 succ  27.2s c0 b2 t0+2
+  m16 v31 succ  35.9s c0 b2 t0+2
+  m17 v31 succ  26.1s c0 b1 t0+1
+  m18 v31 succ  33.5s c0 b2 t0+2
+  m19 v31 succ  36.3s c0 b3 t0+3
+  m20 v31 succ  20.5s c0 b1 t0+1
+  m21 v31 succ  39.0s c0 b2 t0+2
+  m22 v31 succ  37.9s c0 b3 t0+3
+  m23 v31 succ  34.1s c0 b2 t0+2
+  m24 v31 succ  36.5s c0 b3 t0+3
+  m25 v31 succ  42.5s c0 b3 t0+3
+  m26 v31 succ  39.1s c0 b3 t0+3
+  m27 v31 succ  49.4s c0 b4 t0+4
+  m28 v31 succ  24.6s c0 b2 t0+2
+  m29 v31 succ  40.3s c0 b3 t0+3

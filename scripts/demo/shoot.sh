@@ -1,10 +1,11 @@
 #!/bin/bash
 # shoot.sh VIEWS_TSV OUTDIR : one Gazebo (server + full-window 3D view) per world, screenshot each view
+. "${AHPPA_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/ahppa_env.sh"   # paths: AHPPA_HOME, PX4_DIR, AHPPA_LOGS, ...
 set -u
 TSV=$1; OUT=$2; mkdir -p "$OUT"
 XA=$(ls /run/user/1000/.mutter-Xwaylandauth.* | head -1)
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 XAUTHORITY=$XA QT_QPA_PLATFORM=xcb
-export GZ_SIM_RESOURCE_PATH=$HOME/PX4-Autopilot/Tools/simulation/gz/models:$HOME/PX4-Autopilot/Tools/simulation/gz/worlds
+export GZ_SIM_RESOURCE_PATH=$PX4_DIR/Tools/simulation/gz/models:$PX4_DIR/Tools/simulation/gz/worlds
 H='<gz-gui><property key="state" type="string">floating</property><property key="showTitleBar" type="bool">false</property><property key="width" type="double">5</property><property key="height" type="double">5</property><property key="resizable" type="bool">false</property></gz-gui>'
 while IFS=$'\t' read -r NAME SRC VIEWS; do
   SRC=$(eval echo "$SRC")

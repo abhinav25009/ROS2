@@ -1,0 +1,92 @@
+
+A module that was compiled using NumPy 1.x cannot be run in
+NumPy 2.2.6 as it may crash. To support both 1.x and 2.x
+versions of NumPy, modules must be compiled with NumPy 2.0.
+Some module may need to rebuild instead e.g. with 'pybind11>=2.12'.
+
+If you are a user of the module, the easiest solution will be to
+downgrade to 'numpy<2' or try to upgrade the affected module.
+We expect that some modules will need time to support NumPy 2.
+
+Traceback (most recent call last):  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/stuck_sim.py", line 64, in <module>
+    import mission_sim as S                                         # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/mission_sim.py", line 49, in <module>
+    import ahppa_multiworld as M                                   # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/benchmark/ahppa_multiworld.py", line 61, in <module>
+    import portfolio as P                                         # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/portfolio.py", line 65, in <module>
+    from clearance_astar import ClearanceAStar                    # noqa: E402
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/clearance_astar.py", line 34, in <module>
+    from edt import distance_transform_edt
+  File "/home/abhinav2129/Indoor-Drone-Navigation/planners/ahppa/edt.py", line 26, in <module>
+    from scipy.ndimage import distance_transform_edt as _scipy_edt
+  File "/usr/lib/python3/dist-packages/scipy/ndimage/__init__.py", line 151, in <module>
+    from ._filters import *  # noqa: F401 F403
+  File "/usr/lib/python3/dist-packages/scipy/ndimage/_filters.py", line 37, in <module>
+    from . import _nd_image
+AttributeError: _ARRAY_API not found
+
+glass_corr: 30 missions
+  m00 v2 time 123.3s c0 b74 t0+0 | r31 time 123.0s c0 b21 t0+21 | m31 succ  27.7s c0 b1 t0+1 | v31 succ  31.7s c0 b1 t0+1
+  m01 r31 time 122.6s c0 b21 t0+21 | m31 succ  29.3s c0 b1 t0+1 | v31 succ  33.3s c0 b1 t0+1 | v2 time 121.7s c0 b73 t0+0
+  m02 m31 succ  27.3s c0 b1 t0+1 | v31 succ  31.3s c0 b1 t0+1 | v2 time 120.8s c0 b73 t0+0 | r31 time 123.7s c0 b21 t0+21
+  m03 v31 succ  33.2s c0 b1 t0+1 | v2 time 128.4s c0 b77 t0+0 | r31 time 128.5s c0 b22 t0+22 | m31 succ  29.4s c0 b1 t0+1
+  m04 v2 time 121.1s c0 b73 t0+0 | r31 time 122.0s c0 b21 t0+21 | m31 succ  27.8s c0 b1 t0+1 | v31 succ  31.6s c0 b1 t0+1
+  m05 r31 time 128.1s c0 b22 t0+22 | m31 succ  29.5s c0 b1 t0+1 | v31 succ  33.5s c0 b1 t0+1 | v2 time 126.4s c0 b76 t0+0
+  m06 m31 succ  29.3s c0 b1 t0+1 | v31 succ  33.4s c0 b1 t0+1 | v2 time 119.3s c0 b72 t0+0 | r31 time 121.9s c0 b21 t0+21
+  m07 v31 succ  31.7s c0 b1 t0+1 | v2 time 124.0s c0 b75 t0+0 | r31 time 127.4s c0 b22 t0+22 | m31 succ  27.7s c0 b1 t0+1
+  m08 v2 time 124.4s c0 b75 t0+0 | r31 time 127.8s c0 b22 t0+22 | m31 succ  29.0s c0 b1 t0+1 | v31 succ  32.9s c0 b1 t0+1
+  m09 r31 time 127.8s c0 b22 t0+22 | m31 succ  29.2s c0 b1 t0+1 | v31 succ  33.2s c0 b1 t0+1 | v2 time 126.1s c0 b76 t0+0
+  m10 m31 succ  29.5s c0 b1 t0+1 | v31 succ  33.4s c0 b1 t0+1 | v2 time 130.5s c0 b78 t0+0 | r31 time 134.1s c0 b23 t0+23
+  m11 v31 succ  31.9s c0 b1 t0+1 | v2 time 122.3s c0 b74 t0+0 | r31 time 122.2s c0 b21 t0+21 | m31 succ  27.9s c0 b1 t0+1
+  m12 v2 time 117.8s c0 b71 t0+0 | r31 time 121.9s c0 b21 t0+21 | m31 succ  28.9s c0 b1 t0+1 | v31 succ  32.9s c0 b1 t0+1
+  m13 r31 time 127.4s c0 b22 t0+22 | m31 succ  28.6s c0 b1 t0+1 | v31 succ  32.5s c0 b1 t0+1 | v2 time 125.6s c0 b76 t0+0
+  m14 m31 succ  29.7s c0 b1 t0+1 | v31 succ  33.7s c0 b1 t0+1 | v2 time 121.6s c0 b73 t0+0 | r31 time 122.6s c0 b21 t0+21
+  m15 v31 succ  32.9s c0 b1 t0+1 | v2 time 127.8s c0 b77 t0+0 | r31 time 127.9s c0 b22 t0+22 | m31 succ  28.9s c0 b1 t0+1
+  m16 v2 time 121.8s c0 b73 t0+0 | r31 time 122.2s c0 b21 t0+21 | m31 succ  29.0s c0 b1 t0+1 | v31 succ  33.4s c0 b1 t0+1
+  m17 r31 time 122.3s c0 b21 t0+21 | m31 succ  28.5s c0 b1 t0+1 | v31 succ  32.5s c0 b1 t0+1 | v2 time 121.3s c0 b73 t0+0
+  m18 m31 succ  30.1s c0 b1 t0+1 | v31 succ  33.9s c0 b1 t0+1 | v2 time 126.6s c0 b76 t0+0 | r31 time 128.4s c0 b22 t0+22
+  m19 v31 succ  33.2s c0 b1 t0+1 | v2 time 129.6s c0 b78 t0+0 | r31 time 133.8s c0 b23 t0+23 | m31 succ  29.2s c0 b1 t0+1
+  m20 v2 time 127.8s c0 b77 t0+0 | r31 time 128.0s c0 b22 t0+22 | m31 succ  29.8s c0 b1 t0+1 | v31 succ  33.9s c0 b1 t0+1
+  m21 r31 time 121.7s c0 b21 t0+21 | m31 succ  27.6s c0 b1 t0+1 | v31 succ  31.7s c0 b1 t0+1 | v2 time 117.7s c0 b71 t0+0
+  m22 m31 succ  30.3s c0 b1 t0+1 | v31 succ  34.2s c0 b1 t0+1 | v2 time 123.7s c0 b74 t0+0 | r31 time 123.4s c0 b21 t0+21
+  m23 v31 succ  32.8s c0 b1 t0+1 | v2 time 122.4s c0 b74 t0+0 | r31 time 122.0s c0 b21 t0+21 | m31 succ  28.3s c0 b1 t0+1
+  m24 v2 time 124.5s c0 b75 t0+0 | r31 time 127.9s c0 b22 t0+22 | m31 succ  27.9s c0 b1 t0+1 | v31 succ  31.9s c0 b1 t0+1
+  m25 r31 time 127.6s c0 b22 t0+22 | m31 succ  28.5s c0 b1 t0+1 | v31 succ  32.5s c0 b1 t0+1 | v2 time 122.6s c0 b74 t0+0
+  m26 m31 succ  27.2s c0 b1 t0+1 | v31 succ  31.2s c0 b1 t0+1 | v2 time 120.9s c0 b73 t0+0 | r31 time 122.0s c0 b21 t0+21
+  m27 v31 succ  32.8s c0 b1 t0+1 | v2 time 124.4s c0 b75 t0+0 | r31 time 127.5s c0 b22 t0+22 | m31 succ  28.6s c0 b1 t0+1
+  m28 v2 time 123.5s c0 b74 t0+0 | r31 time 122.9s c0 b21 t0+21 | m31 succ  29.3s c0 b1 t0+1 | v31 succ  33.4s c0 b1 t0+1
+  m29 r31 time 128.4s c0 b22 t0+22 | m31 succ  30.3s c0 b1 t0+1 | v31 succ  34.3s c0 b1 t0+1 | v2 time 125.0s c0 b75 t0+0
+
+post_door: 30 missions
+  m00 v2 time 111.4s c0 b67 t0+0 | r31 time 116.2s c0 b20 t0+20 | m31 succ  16.1s c0 b1 t0+1 | v31 succ  19.4s c0 b1 t0+1
+  m01 r31 time 116.3s c0 b20 t0+20 | m31 succ  16.4s c0 b1 t0+1 | v31 succ  21.2s c0 b1 t0+1 | v2 time 114.5s c0 b69 t0+0
+  m02 m31 succ  15.3s c0 b1 t0+1 | v31 succ  19.0s c0 b1 t0+1 | v2 time 109.2s c0 b66 t0+0 | r31 time 110.1s c0 b19 t0+19
+  m03 v31 succ  24.9s c0 b1 t0+1 | v2 time 101.8s c0 b62 t0+0 | r31 time 103.6s c0 b18 t0+18 | m31 succ  19.7s c0 b1 t0+1
+  m04 v2 time 103.9s c0 b63 t0+0 | r31 time 104.1s c0 b18 t0+18 | m31 succ  18.8s c0 b1 t0+1 | v31 succ  23.2s c0 b1 t0+1
+  m05 r31 time 115.6s c0 b20 t0+20 | m31 succ  20.2s c0 b1 t0+1 | v31 succ  24.6s c0 b1 t0+1 | v2 time 115.5s c0 b70 t0+0
+  m06 m31 succ  20.5s c0 b1 t0+1 | v31 succ  25.4s c0 b1 t0+1 | v2 time 101.6s c0 b62 t0+0 | r31 time 103.3s c0 b18 t0+18
+  m07 v31 succ  20.3s c0 b1 t0+1 | v2 time 118.0s c0 b71 t0+0 | r31 time 117.1s c0 b20 t0+20 | m31 succ  16.3s c0 b1 t0+1
+  m08 v2 time 107.2s c0 b65 t0+0 | r31 time 109.7s c0 b19 t0+19 | m31 succ  19.3s c0 b1 t0+1 | v31 succ  24.3s c0 b1 t0+1
+  m09 r31 time 109.6s c0 b19 t0+19 | m31 succ  19.7s c0 b1 t0+1 | v31 succ  24.4s c0 b1 t0+1 | v2 time 108.8s c0 b66 t0+0
+  m10 m31 succ  19.6s c0 b1 t0+1 | v31 succ  24.4s c0 b1 t0+1 | v2 time 102.3s c0 b62 t0+0 | r31 time 104.0s c0 b18 t0+18
+  m11 v31 succ  23.8s c0 b1 t0+1 | v2 time 103.7s c0 b63 t0+0 | r31 time 103.7s c0 b18 t0+18 | m31 succ  19.5s c0 b1 t0+1
+  m12 v2 time 112.3s c0 b68 t0+0 | r31 time 115.6s c0 b20 t0+20 | m31 succ  19.5s c0 b1 t0+1 | v31 succ  23.5s c0 b1 t0+1
+  m13 r31 time 121.2s c0 b21 t0+21 | m31 succ  20.6s c0 b1 t0+1 | v31 succ  24.8s c0 b1 t0+1 | v2 time 117.0s c0 b71 t0+0
+  m14 m31 succ  19.3s c0 b1 t0+1 | v31 succ  23.9s c0 b1 t0+1 | v2 time 106.9s c0 b65 t0+0 | r31 time 109.5s c0 b19 t0+19
+  m15 v31 succ  22.1s c0 b1 t0+1 | v2 time 107.2s c0 b65 t0+0 | r31 time 109.8s c0 b19 t0+19 | m31 succ  18.4s c0 b1 t0+1
+  m16 v2 time 113.4s c0 b68 t0+0 | r31 time 116.8s c0 b20 t0+20 | m31 succ  11.7s c0 b1 t0+1 | v31 succ  15.6s c0 b1 t0+1
+  m17 r31 time 109.5s c0 b19 t0+19 | m31 succ  20.0s c0 b1 t0+1 | v31 succ  24.4s c0 b1 t0+1 | v2 time 105.8s c0 b64 t0+0
+  m18 m31 succ  19.9s c0 b1 t0+1 | v31 succ  23.7s c0 b1 t0+1 | v2 time 104.2s c0 b63 t0+0 | r31 time 104.2s c0 b18 t0+18
+  m19 v31 succ  19.2s c0 b1 t0+1 | v2 time 107.8s c0 b65 t0+0 | r31 time 110.4s c0 b19 t0+19 | m31 succ  15.0s c0 b1 t0+1
+  m20 v2 time 111.3s c0 b68 t0+0 | r31 time 114.6s c0 b20 t0+20 | m31 succ  21.4s c0 b1 t0+1 | v31 succ  26.0s c0 b1 t0+1
+  m21 r31 time 109.3s c0 b19 t0+19 | m31 succ  19.3s c0 b1 t0+1 | v31 succ  23.3s c0 b1 t0+1 | v2 time 105.1s c0 b64 t0+0
+  m22 m31 succ  19.3s c0 b1 t0+1 | v31 succ  24.0s c0 b1 t0+1 | v2 time 113.8s c0 b69 t0+0 | r31 time 115.4s c0 b20 t0+20
+  m23 v31 succ  23.4s c0 b1 t0+1 | v2 time 105.1s c0 b64 t0+0 | r31 time 109.2s c0 b19 t0+19 | m31 succ  18.9s c0 b1 t0+1
+  m24 v2 time 107.5s c0 b65 t0+0 | r31 time 110.0s c0 b19 t0+19 | m31 succ  18.4s c0 b1 t0+1 | v31 succ  22.2s c0 b1 t0+1
+  m25 r31 time 115.0s c0 b20 t0+20 | m31 succ  20.7s c0 b1 t0+1 | v31 succ  25.3s c0 b1 t0+1 | v2 time 113.6s c0 b69 t0+0
+  m26 m31 succ  19.9s c0 b1 t0+1 | v31 succ  24.2s c0 b1 t0+1 | v2 time 110.4s c0 b67 t0+0 | r31 time 114.8s c0 b20 t0+20
+  m27 v31 succ  18.9s c0 b1 t0+1 | v2 time 111.9s c0 b67 t0+0 | r31 time 116.8s c0 b20 t0+20 | m31 succ  14.8s c0 b1 t0+1
+  m28 v2 time 113.3s c0 b69 t0+0 | r31 time 115.0s c0 b20 t0+20 | m31 succ  19.7s c0 b1 t0+1 | v31 succ  25.0s c0 b1 t0+1
+  m29 r31 time 121.2s c0 b21 t0+21 | m31 succ  20.4s c0 b1 t0+1 | v31 succ  24.5s c0 b1 t0+1 | v2 time 118.7s c0 b72 t0+0
+DONE

@@ -3,7 +3,7 @@
 (positions, contacts, remembered barriers) for the demo animation.
   python3 trace_sim.py SCENARIO MISSION OUT.json"""
 import argparse, json, sys, os
-sys.path.insert(0, os.path.expanduser('~/Indoor-Drone-Navigation/benchmark'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'benchmark'))
 import numpy as np
 import stuck_sim as SS
 P, M = SS.P, SS.M

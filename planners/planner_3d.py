@@ -55,6 +55,8 @@ from core.octomap_3d_query import OctoMap3DQuery
 Z_LAYERS = [1.2, 1.8, 2.4,        # ground floor  (clear 0.00-2.80 m)
             2.9,                   # slab test layer
             3.6, 4.2, 4.8, 5.4]    # first floor   (3.00 m up to the roof)
+if os.environ.get('AHPPA_ZLAYERS'):                                 # AHPPA-S27: e.g. three floors
+    Z_LAYERS = [float(v) for v in os.environ['AHPPA_ZLAYERS'].split(',')]
 DRONE_CLEARANCE = 0.3             # metres above and below drone center
 DEFAULT_LAYER = 1                 # index into Z_LAYERS (1.8m)
 
@@ -138,6 +140,9 @@ class MultiLayerPlanner:
         grid = np.zeros((H, W), dtype=np.uint8)
         z_min = z_alt - DRONE_CLEARANCE
         z_max = z_alt + DRONE_CLEARANCE
+        _oc = float(os.environ.get('AHPPA_OVERFLY_CLEAR', '0'))               # AHPPA-S21p
+        if _oc > DRONE_CLEARANCE:
+            z_min = min(z_min, max(z_alt - _oc, 0.35))
 
         band = pts[(pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)]
         if len(band):
@@ -244,6 +249,16 @@ class MultiLayerPlanner:
                 print("  ❌ Cannot find free start cell on any layer!")
                 return None
 
+        # AHPPA-S14: nudge a blocked goal cell too (it is often the clamped grid edge)
+        if os.environ.get('AHPPA_GOAL_NUDGE', '0') == '1':
+            gl = goal_layer if goal_layer is not None else DEFAULT_LAYER
+            if not any(self.is_free(goal_rc[0], goal_rc[1], l)
+                       for l in ([gl] if goal_layer is not None else range(self.num_layers))):
+                ng = self._nearest_free_2d(goal_rc, gl)
+                if ng is not None and ng != goal_rc:
+                    gx2, gy2 = self._grid_to_world(*ng)
+                    print(f"  🎯 [S14] goal cell blocked - nudged to ({gx2:.2f}, {gy2:.2f})")
+                    goal_rc = ng
         # Start node: (row, col, layer)
         start = (start_rc[0], start_rc[1], start_layer)
 

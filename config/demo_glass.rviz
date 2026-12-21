@@ -1,8 +1,4 @@
-Panels:
-  - Class: rviz_common/Displays
-    Name: Displays
-  - Class: rviz_common/Views
-    Name: Views
+Panels: []
 Visualization Manager:
   Class: ""
   Displays:
@@ -123,7 +119,7 @@ Visualization Manager:
     # ── Semantic Camera Overlay (YOLOv8 annotated feed) ─────────────────────
     - Class: rviz_default_plugins/Image
       Name: "Semantic Camera"
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /semantic/overlay
         Depth: 1

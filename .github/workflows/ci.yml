@@ -1,0 +1,42 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    name: planner unit tests (no ROS)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install "numpy<2" scipy pytest
+      - name: safety layer + AHPPA self-tests + profiler smoke
+        run: python -m pytest -q ros2/ahppa_nav/test
+
+  ros:
+    name: colcon build + test (ROS 2 Humble)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and test in the Docker test stage
+        run: docker build -f docker/Dockerfile --target test -t ahppa_nav:test .
+
+  image:
+    name: runtime image (amd64 + arm64)
+    runs-on: ubuntu-22.04
+    needs: ros
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: ahppa_nav:ci

@@ -145,6 +145,22 @@ BAR_D = 0.30
 # the drone centre 0.30-0.39 m from the pane - inside the 0.40 m margin's
 # tracking-error budget. Applies to memory only, not to sensed obstacles.
 MEMORY_EXTRA_M = float(os.environ.get('AHPPA_V3_MEMORY_EXTRA_M', '0.3'))
+# GAP-AWARE BAR ENDS (AHPPA_V3_GAP_AWARE=1, default OFF: stuck_sim v31 x210, bumps/mission 1.55 -> 1.85 and 1 zigzag failure; the two_panes failures had already relaxed to hull). Stage-1 PX4 flights
+# 2026-12-05 (two_panes, caged): a contact 0.3 m from the true end of a pane
+# drew a bar 2 m PAST that end, which with the wall beyond left a one-cell
+# corridor; the planner squeezed the drone along the room wall and it stuck
+# there. The wall hypothesis is only a guess beyond the outermost contact, so
+# each bar end now stops OPEN_MIN short (in free C-space) of the next mapped
+# obstacle along the surface line: the unknown stretch is left open to probe
+# rather than sealed. Never shorter than HULL_EXT (known glass). In open
+# space nothing changes (full BAR_W / 2).
+GAP_AWARE = os.environ.get('AHPPA_V3_GAP_AWARE', '0') not in ('0', '', 'false')
+OPEN_MIN = float(os.environ.get('AHPPA_V3_OPEN_MIN', '0.5'))
+# AHPPA-S7B v3.3: start relief under drift (see _relieve)
+RELIEF = os.environ.get('AHPPA_V3_RELIEF', '0') not in ('0', '', 'false')
+RELIEF_EPS = 0.05                   # the drone may not get closer than (current distance - this)
+RELIEF_MIN = 0.10                   # never relieve onto the barrier line itself
+RELIEF_PAD = 0.5                    # relief region: full inflation + this, around the drone
 # v3.1 SURFACE FUSION (AHPPA_V3_FUSE=1, default on): PX4 glass flights
 # 2026-11-19 (20-flight batch): a barrier is drawn across the HEADING, so a
 # drone that hits a flat pane at an angle gets a barrier tilted against the
@@ -161,13 +177,36 @@ MEMORY_EXTRA_M = float(os.environ.get('AHPPA_V3_MEMORY_EXTRA_M', '0.3'))
 #   instead of dropping straight to single points: in 2 of 10 flights the
 #   'dot' fallback sent the drone back into the pane it had already hit.
 FUSE = os.environ.get('AHPPA_V3_FUSE', '1') not in ('0', '', 'false')
-FUSE_D = 5.0
+FUSE_D = float(os.environ.get('AHPPA_V3_FUSE_D', '5.0'))   # AHPPA-S9: configurable (theory, Remark 2)
+REPOSITION = os.environ.get('AHPPA_V3_REPOSITION', '0') not in ('0', '', 'false')  # AHPPA-S9
 FUSE_TOL = 0.4
 FUSE_COS = 0.8
 FUSE_AGREE = 0.5                    # headings within 60 deg: same face, not an L corner
 HULL_EXT = 0.5
 MEMORY_MAX = 30                     # oldest barriers are dropped first
+# AHPPA-S3 BUMPER BASELINE (AHPPA_BUMPER=1): what a standard costmap bumper layer does
+# (e.g. Nav2 range/bumper sensor sources): mark a small obstacle at the contact point and
+# clear it after a timeout. No wall hypothesis, no surface fusion, no permanent memory.
+BUMPER = os.environ.get('AHPPA_BUMPER', '0') not in ('0', '', 'false')
+BUMPER_TTL = float(os.environ.get('AHPPA_BUMPER_TTL', '15'))
+if BUMPER:
+    BAR_W, FUSE = 0.6, False
+PRUNE = os.environ.get('AHPPA_V3_PRUNE', '0') == '1'       # AHPPA-S22
+PRUNE_MAX = int(os.environ.get('AHPPA_V3_PRUNE_MAX', '1'))
 MEMORY = []                         # dicts: cx, cy, hx, hy (unit heading), t
+SONAR_THIN = os.environ.get('AHPPA_SONAR_THIN', '0') == '1'           # AHPPA-S20
+SONAR_THIN_M = float(os.environ.get('AHPPA_SONAR_THIN_M', '0.45'))
+# AHPPA-S28: people-aware layer. The navigator fills these from its tracker (ahppa/people.py).
+VZONES = [tuple(float(v) for v in z.split(',')) for z in os.environ.get('AHPPA_VERTICAL_ZONES', '').split('/') if z.strip()]   # AHPPA-S28d
+SLAB_IDX = tuple(int(v) for v in os.environ.get('AHPPA_SLAB_LAYERS', '').split(',') if v.strip())   # AHPPA-S28f
+STOREY_LOCK = tuple(int(v) for v in os.environ.get('AHPPA_STOREY_LOCK', '').split(',') if v.strip())   # AHPPA-S28b
+PEOPLE = []                          # active tracks: dict(name, kind, x, y, z0, r, h, vx, vy, t)
+PEOPLE_HIST = []                     # (t, x, y, z0, h) recent track points (phantom-voxel clearing)
+PEOPLE_EXTRA_M = float(os.environ.get('AHPPA_PEOPLE_EXTRA_M', '0.35'))
+PEOPLE_CLEAR_Z = float(os.environ.get('AHPPA_PEOPLE_CLEAR_Z', '0.5'))
+PEOPLE_CLEAR_R = float(os.environ.get('AHPPA_PEOPLE_CLEAR_R', '0.45'))
+PEOPLE_PRED = tuple(float(v) for v in os.environ.get('AHPPA_PEOPLE_PRED', '0,0.5,1.0,1.5,2.0').split(','))
+SONAR_PTS = None                    # AHPPA-S8: (N, 2) occupied cells of the ultrasonic layer, set by the navigator
 _escape_request = False
 CLOCK = time.monotonic
 CLOCK_IS_SIM = False
@@ -190,10 +229,16 @@ def enabled():
     return os.environ.get('AHPPA_PORTFOLIO', '0') not in ('0', '', 'false')
 
 
+SLAB = os.environ.get('AHPPA_V3_SLAB', '0') == '1'                         # AHPPA-S24
+SLAB_H = float(os.environ.get('AHPPA_V3_SLAB_H', '0.35'))
+LAST_Z = None
+
+
 def observe(x, y, z, goal_active):
     """Feed one pose to the deadlock watchdog. Call every control tick; it
     down-samples to WATCHDOG_PERIOD_S itself. Returns True while deadlocked."""
-    global _last_obs_t
+    global _last_obs_t, LAST_Z
+    LAST_Z = float(z)                                                        # AHPPA-S24
     t = CLOCK()
     if not goal_active:
         WATCHDOG.update(x, y, z, t, goal_active=False)
@@ -217,22 +262,43 @@ def deadlock_edge():
     return False
 
 
+# AHPPA-S15 detect-then-verify baseline (stage15_code/patch_dv.py)
+VERIFIED = []          # (x0, y0, x1, y1): panes a detector proposed and a touch confirmed
+DV_TARGET = None       # dict(k, seg): the pane being verified now
+DV_ON_CONFIRM = None   # navigator callback
+
+
+def _seg_dist(x, y, sg):
+    x0, y0, x1, y1 = sg
+    dx, dy = x1 - x0, y1 - y0
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / L2))
+    return math.hypot(x - x0 - t * dx, y - y0 - t * dy)
+
+
 def report_stuck(x, y, hx, hy, source='fast'):
     """v3: the drone is stuck at (x, y) while trying to move along (hx, hy).
     Remember a barrier there and make the next plan an ESCAPE plan. No-op
     unless AHPPA_V3=1. Returns True if a barrier was stored."""
-    global _escape_request
+    global _escape_request, DV_TARGET
     if not V3:
         return False
     n = (hx * hx + hy * hy) ** 0.5
     if n < 1e-6:
         return False
     MEMORY.append(dict(cx=x + hx / n * BAR_D, cy=y + hy / n * BAR_D,
-                       hx=hx / n, hy=hy / n, t=CLOCK(), src=source))
+                       hx=hx / n, hy=hy / n, t=CLOCK(), src=source, cz=LAST_Z))   # AHPPA-S24: cz
     del MEMORY[:-MEMORY_MAX]
     _escape_request = True
     print(f"  🧱 [portfolio] stuck ({source}) at ({x:.2f}, {y:.2f}) heading "
           f"({hx / n:+.2f}, {hy / n:+.2f}) -> barrier #{len(MEMORY)}, next plan in ESCAPE")
+    if DV_TARGET is not None and _seg_dist(x, y, DV_TARGET['seg']) < 1.2:     # AHPPA-S15
+        VERIFIED.append(DV_TARGET['seg'])
+        print(f"  ✅ [DV] the touch confirms pane {DV_TARGET['k']}: mapped as a full wall "
+              f"({len(VERIFIED)} verified)")
+        DV_TARGET = None
+        if DV_ON_CONFIRM is not None:
+            DV_ON_CONFIRM()
     return True
 
 
@@ -257,27 +323,85 @@ def _clusters(mem):
     return cl
 
 
-def memory_segments(mem=None, kind='bar', fuse=None):
+def _bumper_expire():
+    if BUMPER:
+        t = CLOCK()
+        MEMORY[:] = [m for m in MEMORY if t - m['t'] < BUMPER_TTL]
+
+
+SNAP = float(os.environ.get('AHPPA_V3_SNAP', '0'))                       # AHPPA-S23
+SNAP_FRAME = None                                                         # radians, set by the navigator
+
+
+def set_frame_from_grid(occ):
+    """Dominant wall direction (mod 90 deg) of a 0/1 occupancy array; None if too little structure."""
+    global SNAP_FRAME
+    a = np.asarray(occ, dtype=float)
+    if a.ndim != 2 or a.sum() < 50:
+        return None
+    for _ in range(3):                            # box blur: oblique walls are staircases on the grid
+        a = (a + np.roll(a, 1, 0) + np.roll(a, -1, 0) + np.roll(a, 1, 1) + np.roll(a, -1, 1)) / 5.0
+    gy, gx = np.gradient(a)
+    m = np.hypot(gx, gy)
+    k = m > 0.02
+    if k.sum() < 50:
+        return None
+    th = np.arctan2(gy[k], gx[k])
+    z = (m[k] * np.exp(4j * th)).sum()            # circular mean with period 90 deg
+    if abs(z) < 0.1 * m[k].sum():
+        return None                                # no dominant direction
+    SNAP_FRAME = float(np.mod(np.angle(z) / 4, np.pi / 2)) % (np.pi / 2 - 1e-9)
+    return SNAP_FRAME
+
+
+def _snap_dir(hx, hy):
+    """Wall normal (hx, hy) rotated onto the map frame if within SNAP deg, else unchanged."""
+    if SNAP <= 0 or SNAP_FRAME is None:
+        return hx, hy
+    a = math.atan2(hy, hx)
+    k = round((a - SNAP_FRAME) / (math.pi / 2))
+    t = SNAP_FRAME + k * math.pi / 2
+    if abs(math.degrees(math.atan2(math.sin(a - t), math.cos(a - t)))) > SNAP:
+        return hx, hy
+    return math.cos(t), math.sin(t)
+
+
+def memory_segments(mem=None, kind='bar', fuse=None, free_len=None, clearance=0.0):
     """Remembered barriers as segments (x0, y0, x1, y1). kind: 'bar' (wall
-    hypothesis), 'hull' (measured span only), 'dot' (contact points)."""
+    hypothesis), 'hull' (measured span only), 'dot' (contact points).
+    free_len(x, y, ux, uy, max_d) -> free distance along (ux, uy) in the
+    sensed C-space map; with it (and GAP_AWARE) each 'bar' end is clipped to
+    leave `clearance` of opening before the next mapped obstacle."""
+    if mem is None:
+        _bumper_expire()  # AHPPA-S3
     mem = MEMORY if mem is None else mem
     fuse = FUSE if fuse is None else fuse
     if kind == 'dot':
         return [(m['cx'], m['cy'], m['cx'], m['cy']) for m in mem]
     half = BAR_W / 2 if kind == 'bar' else HULL_EXT
+    clip = kind == 'bar' and GAP_AWARE and free_len is not None
+
+    def ext(px, py, ux, uy):
+        if not clip:
+            return half
+        d = free_len(px, py, ux, uy, half + clearance)
+        return min(half, max(HULL_EXT, d - clearance))
+
     segs = []
     for c in (_clusters(mem) if fuse else [[i] for i in range(len(mem))]):
         if len(c) == 1:
             m = mem[c[0]]
-            px, py = -m['hy'], m['hx']                      # across the heading
-            segs.append((m['cx'] - px * half, m['cy'] - py * half,
-                         m['cx'] + px * half, m['cy'] + py * half))
-            continue
-        pts = np.array([[mem[j]['cx'], mem[j]['cy']] for j in c])
-        ctr = pts.mean(0)
-        d = np.linalg.svd(pts - ctr)[2][0]
-        t = (pts - ctr) @ d
-        a, b = ctr + d * (t.min() - half), ctr + d * (t.max() + half)
+            _hx, _hy = _snap_dir(m['hx'], m['hy']) if kind == 'bar' else (m['hx'], m['hy'])   # AHPPA-S23
+            ctr, d, lo, hi = np.array([m['cx'], m['cy']]), np.array([-_hy, _hx]), 0.0, 0.0
+        else:
+            pts = np.array([[mem[j]['cx'], mem[j]['cy']] for j in c])
+            ctr = pts.mean(0)
+            d = np.linalg.svd(pts - ctr)[2][0]
+            t = (pts - ctr) @ d
+            lo, hi = t.min(), t.max()
+        e0, e1 = ctr + d * lo, ctr + d * hi
+        a = e0 - d * ext(e0[0], e0[1], -d[0], -d[1])
+        b = e1 + d * ext(e1[0], e1[1], d[0], d[1])
         segs.append((a[0], a[1], b[0], b[1]))
     return segs
 
@@ -286,6 +410,8 @@ def ladder():
     """Memory levels tried in turn when memory seals every route."""
     if not MEMORY:
         return ('none',)
+    if REPOSITION:                      # AHPPA-S9: Theorem 3 plans at hull level
+        return ('hull', 'dot', 'none') if FUSE else ('dot', 'none')
     return ('bar', 'hull', 'dot', 'none') if FUSE else ('bar', 'dot', 'none')
 
 
@@ -331,6 +457,73 @@ class PortfolioPlanner(MultiLayerPlanner):
         self.last_race = None
         self.last_memory = None
         self.safety_margin_m = float(safety_margin)
+
+    # -- AHPPA-S28: people-aware layer ----------------------------------------
+    def _build_layer_grid(self, base_grid, z_alt):
+        """Remove the voxels a tracked person or robot left along its recent path (they are
+        not walls); its current position is blocked again by _apply_people."""
+        g = super()._build_layer_grid(base_grid, z_alt)
+        if not PEOPLE_HIST:
+            return g
+        pts = [(x, y) for (_, x, y, z0, h) in PEOPLE_HIST if z0 - 0.3 <= z_alt <= z0 + h + 0.3]
+        if not pts:
+            return g
+        g = np.array(g, copy=True)
+        res, R = self.resolution, PEOPLE_CLEAR_R
+        k = int(math.ceil(R / res))
+        H, W = g.shape
+        for x, y in pts:
+            rc = int(math.floor((y - self.origin_y) / res)); cc = int(math.floor((x - self.origin_x) / res))
+            r0, r1, c0, c1 = max(0, rc - k), min(H, rc + k + 1), max(0, cc - k), min(W, cc + k + 1)
+            if r0 >= r1 or c0 >= c1:
+                continue
+            yy = self.origin_y + (np.arange(r0, r1) + 0.5) * res
+            xx = self.origin_x + (np.arange(c0, c1) + 0.5) * res
+            disk = (xx[None, :] - x) ** 2 + (yy[:, None] - y) ** 2 <= R * R
+            sub = g[r0:r1, c0:c1]
+            sub[disk] = 0
+        return g
+
+    def _apply_people(self, sx, sy, gx, gy, pred=None, extra=None):
+        """Block a disk round each tracked person or robot at its predicted positions, on the
+        layers from its feet to PEOPLE_CLEAR_Z above its head. Never over the start or goal."""
+        if not PEOPLE:
+            return
+        L = len(self.layer_grids)
+        res, H, W = self.resolution, self.height, self.width
+        blk = np.zeros((L, H, W), dtype=bool)
+        n = 0
+        for p in PEOPLE:
+            lay = [i for i, zl in enumerate(list(Z_LAYERS)[:L])
+                   if p['z0'] - 0.5 <= zl <= p['z0'] + p['h'] + PEOPLE_CLEAR_Z]
+            if not lay:
+                continue
+            R0 = p['r'] + self.safety_margin_m + (PEOPLE_EXTRA_M if extra is None else extra)
+            for dt in (PEOPLE_PRED if pred is None else pred):
+                px, py = p['x'] + p['vx'] * dt, p['y'] + p['vy'] * dt
+                R = R0
+                for ex, ey in ((sx, sy), (gx, gy)):
+                    d = math.hypot(ex - px, ey - py)
+                    if d < R + 0.2:
+                        R = max(0.0, d - 0.2)
+                if R <= res:
+                    continue
+                k = int(math.ceil(R / res))
+                rc = int(math.floor((py - self.origin_y) / res)); cc = int(math.floor((px - self.origin_x) / res))
+                r0, r1, c0, c1 = max(0, rc - k), min(H, rc + k + 1), max(0, cc - k), min(W, cc + k + 1)
+                if r0 >= r1 or c0 >= c1:
+                    continue
+                yy = self.origin_y + (np.arange(r0, r1) + 0.5) * res
+                xx = self.origin_x + (np.arange(c0, c1) + 0.5) * res
+                disk = (xx[None, :] - px) ** 2 + (yy[:, None] - py) ** 2 <= R * R
+                for i in lay:
+                    blk[i, r0:r1, c0:c1] |= disk
+                n += 1
+        if n:
+            self.layer_grids = [np.where(blk[i], 1, g).astype(np.asarray(g).dtype) for i, g in enumerate(self.layer_grids)]
+            self._grids = np.asarray(self._grids, dtype=bool) | blk
+            STATS['people'] = STATS.get('people', 0) + 1
+            print(f"    [people] keep-out round {len(PEOPLE)} tracked object(s), {n} predicted disks")
 
     # -- race ------------------------------------------------------------------
     @staticmethod
@@ -499,12 +692,13 @@ class PortfolioPlanner(MultiLayerPlanner):
         return p
 
     # -- v3: stuck memory -------------------------------------------------------
-    def _memory_cells(self, kind):
+    def _memory_cells(self, kind, mem=None):
         """Grid cells of the remembered barriers at memory level `kind`
-        (see memory_segments)."""
+        (see memory_segments). mem: a subset of MEMORY (AHPPA-S24)."""
         rs, cs = [], []
         step = self.resolution / 2
-        for x0, y0, x1, y1 in memory_segments(MEMORY, kind):
+        for x0, y0, x1, y1 in memory_segments(MEMORY if mem is None else mem, kind, free_len=self._free_len,
+                                              clearance=self.safety_margin_m + MEMORY_EXTRA_M + OPEN_MIN):
             n = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / step)))
             ts = np.linspace(0.0, 1.0, n + 1)
             xs, ys = x0 + (x1 - x0) * ts, y0 + (y1 - y0) * ts
@@ -516,19 +710,173 @@ class PortfolioPlanner(MultiLayerPlanner):
         ok = (r >= 0) & (r < self.height) & (c >= 0) & (c < self.width)
         return r[ok], c[ok]
 
-    def _with_memory(self, kind):
+    def _free_len(self, x, y, ux, uy, max_d):
+        """Free distance from (x, y) along (ux, uy) in the SENSED map (the
+        layer grids as built, inflated by the safety margin), checked on the
+        flight layers (1.0-2.5 m); leaving the grid counts as blocked."""
+        g = getattr(self, '_sensed_grids', None)
+        if g is None:
+            g = self._grids
+        ls = [i for i, z in enumerate(Z_LAYERS) if 1.0 <= z <= 2.5] or [0]
+        step = self.resolution / 2
+        for k in range(1, int(max_d / step) + 1):
+            px, py = x + ux * step * k, y + uy * step * k
+            r = int(math.floor((py - self.origin_y) / self.resolution))
+            c = int(math.floor((px - self.origin_x) / self.resolution))
+            if not (0 <= r < self.height and 0 <= c < self.width) or g[ls, r, c].any():
+                return step * (k - 1)
+        return max_d
+
+    def _verified_cells(self):
+        """AHPPA-S15: grid cells of the detector-proposed, touch-verified panes."""
+        rs, cs = [], []
+        step = self.resolution / 2
+        for x0, y0, x1, y1 in VERIFIED:
+            n = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / step)))
+            ts = np.linspace(0.0, 1.0, n + 1)
+            rs.append(np.floor((y0 + (y1 - y0) * ts - self.origin_y) / self.resolution).astype(np.int64))
+            cs.append(np.floor((x0 + (x1 - x0) * ts - self.origin_x) / self.resolution).astype(np.int64))
+        if not rs:
+            return np.zeros(0, np.int64), np.zeros(0, np.int64)
+        r, c = np.concatenate(rs), np.concatenate(cs)
+        ok = (r >= 0) & (r < self.height) & (c >= 0) & (c < self.width)
+        return r[ok], c[ok]
+
+    def _with_memory(self, kind, sonar=False):
         """Install grids = sensed map + inflated memory (every layer: an
-        unseen obstacle that stopped the drone is assumed floor to ceiling).
+        unseen obstacle that stopped the drone is assumed floor to ceiling)
+        + (AHPPA-S8) the ultrasonic layer, inflated by the safety margin like the sensed map.
         Returns the previous (layer_grids, _grids) to restore."""
         saved = (self.layer_grids, self._grids)
-        r, c = self._memory_cells(kind)
+        self._sensed_grids = saved[1]
+        if SLAB and kind != 'none' and MEMORY and any(m.get('cz') is not None for m in MEMORY):   # AHPPA-S24
+            return self._with_memory_slab(kind, sonar, saved)
+        r, c = self._memory_cells(kind) if kind != 'none' else (np.zeros(0, np.int64), np.zeros(0, np.int64))
+        mask = None
         if len(r):
             mask = np.zeros((self.height, self.width), dtype=np.uint8)
             mask[r, c] = 1
             mask = self._inflate(mask, self.safety_margin_m + MEMORY_EXTRA_M).astype(bool)
+            if RELIEF and getattr(self, '_relief_start', None) is not None:
+                mask = self._relieve(mask, r, c, *self._relief_start)
+        vr, vc = self._verified_cells()                                   # AHPPA-S15
+        if len(vr):
+            vm = np.zeros((self.height, self.width), dtype=np.uint8)
+            vm[vr, vc] = 1
+            vm = self._inflate(vm, self.safety_margin_m).astype(bool)
+            mask = vm if mask is None else (mask | vm)
+        if sonar and SONAR_PTS is not None and len(SONAR_PTS):
+            sr = np.floor((SONAR_PTS[:, 1] - self.origin_y) / self.resolution).astype(np.int64)
+            sc = np.floor((SONAR_PTS[:, 0] - self.origin_x) / self.resolution).astype(np.int64)
+            ok = (sr >= 0) & (sr < self.height) & (sc >= 0) & (sc < self.width)
+            if ok.any():
+                sm = np.zeros((self.height, self.width), dtype=np.uint8)
+                sm[sr[ok], sc[ok]] = 1
+                sm = self._inflate(sm, SONAR_THIN_M if sonar == 'thin' else self.safety_margin_m).astype(bool)   # AHPPA-S20
+                mask = sm if mask is None else (mask | sm)
+        if mask is not None:
             self.layer_grids = [np.where(mask, 1, g).astype(np.asarray(g).dtype) for g in saved[0]]
             self._grids = saved[1] | mask[None, :, :]
         return saved
+
+    def _with_memory_slab(self, kind, sonar, saved):                         # AHPPA-S24
+        """As _with_memory, but each contact blocks only the layers near the altitude it happened at."""
+        L = len(saved[0])
+        extra = None
+        vr, vc = self._verified_cells()
+        if len(vr):
+            vm = np.zeros((self.height, self.width), dtype=np.uint8)
+            vm[vr, vc] = 1
+            extra = self._inflate(vm, self.safety_margin_m).astype(bool)
+        if sonar and SONAR_PTS is not None and len(SONAR_PTS):
+            sr = np.floor((SONAR_PTS[:, 1] - self.origin_y) / self.resolution).astype(np.int64)
+            sc = np.floor((SONAR_PTS[:, 0] - self.origin_x) / self.resolution).astype(np.int64)
+            ok = (sr >= 0) & (sr < self.height) & (sc >= 0) & (sc < self.width)
+            if ok.any():
+                sm = np.zeros((self.height, self.width), dtype=np.uint8)
+                sm[sr[ok], sc[ok]] = 1
+                sm = self._inflate(sm, SONAR_THIN_M if sonar == 'thin' else self.safety_margin_m).astype(bool)
+                extra = sm if extra is None else (extra | sm)
+        cache, masks = {}, []
+        for li in range(L):
+            zl = Z_LAYERS[li] if li < len(Z_LAYERS) else None
+            sub = [m for m in MEMORY if m.get('cz') is None or zl is None or abs(m['cz'] - zl) <= SLAB_H]
+            key = tuple(id(m) for m in sub)
+            if key not in cache:
+                mk = None
+                if sub:
+                    r, c = self._memory_cells(kind, sub)
+                    if len(r):
+                        mk = np.zeros((self.height, self.width), dtype=np.uint8)
+                        mk[r, c] = 1
+                        mk = self._inflate(mk, self.safety_margin_m + MEMORY_EXTRA_M).astype(bool)
+                        if RELIEF and getattr(self, '_relief_start', None) is not None:
+                            mk = self._relieve(mk, r, c, *self._relief_start)
+                if extra is not None:
+                    mk = extra if mk is None else (mk | extra)
+                cache[key] = mk
+            masks.append(cache[key])
+        if all(m is None for m in masks):
+            return saved
+        z = np.zeros((self.height, self.width), dtype=bool)
+        full = np.stack([z if m is None else m for m in masks])
+        self.layer_grids = [np.where(full[i], 1, g).astype(np.asarray(g).dtype) for i, g in enumerate(saved[0])]
+        self._grids = saved[1] | full
+        return saved
+
+    def _relieve(self, mask, r, c, sx, sy):
+        """v3.3 (AHPPA-S7B): if the start is inside the memory inflation, shrink the inflation
+        near the drone to its current distance from the barrier cells (minus RELIEF_EPS)."""
+        res = self.resolution
+        sr = int(math.floor((sy - self.origin_y) / res)); sc = int(math.floor((sx - self.origin_x) / res))
+        if not (0 <= sr < self.height and 0 <= sc < self.width) or not mask[sr, sc]:
+            return mask
+        core = np.unique(np.stack([r, c], 1), axis=0)
+        cx = self.origin_x + (core[:, 1] + 0.5) * res; cy = self.origin_y + (core[:, 0] + 0.5) * res
+        d_s = float(np.min(np.hypot(cx - sx, cy - sy)))
+        keep_r = d_s - RELIEF_EPS
+        if keep_r < RELIEF_MIN:
+            return mask                              # on the line: a real contact, no relief
+        R = self.safety_margin_m + MEMORY_EXTRA_M + RELIEF_PAD
+        k = int(math.ceil(R / res))
+        r0, r1 = max(0, sr - k), min(self.height, sr + k + 1)
+        c0, c1 = max(0, sc - k), min(self.width, sc + k + 1)
+        rr, cc = np.mgrid[r0:r1, c0:c1]
+        px = self.origin_x + (cc + 0.5) * res; py = self.origin_y + (rr + 0.5) * res
+        local = np.hypot(px - sx, py - sy) <= R
+        near = (core[:, 0] >= r0 - 2 * k) & (core[:, 0] < r1 + 2 * k) & (core[:, 1] >= c0 - 2 * k) & (core[:, 1] < c1 + 2 * k)
+        ncx, ncy = cx[near], cy[near]
+        dcore = np.min(np.hypot(px[..., None] - ncx, py[..., None] - ncy), axis=-1) if len(ncx) else np.full(px.shape, np.inf)
+        out = mask.copy()
+        sub = out[r0:r1, c0:c1]
+        sub[local & (dcore >= keep_r)] = False
+        STATS['relief'] = STATS.get('relief', 0) + 1
+        print(f"    [portfolio] v3.3 relief: start {d_s:.2f} m from a barrier (inside its inflation); "
+              f"inflation near the drone shrunk to {keep_r:.2f} m")
+        return out
+
+    def _plan_pruned(self, sx, sy, gx, gy, sl, gl, esc, use_sonar):     # AHPPA-S22
+        full = MEMORY[:]
+        cl = _clusters(full) if FUSE else [[i] for i in range(len(full))]
+        weak = [c for c in cl if len(c) <= PRUNE_MAX]
+        weak.sort(key=lambda c: (len(c), 0 if all(full[j].get('src') == 'impact' for j in c) else 1,
+                                 -max(full[j]['t'] for j in c)))
+        for c in weak:
+            MEMORY[:] = [m for j, m in enumerate(full) if j not in c]
+            try:
+                saved = self._with_memory('bar', use_sonar)
+                try:
+                    p = self._plan_v2(sx, sy, gx, gy, sl, gl, esc)
+                finally:
+                    self.layer_grids, self._grids = saved
+            finally:
+                MEMORY[:] = full
+            if p:
+                m = full[c[0]]
+                print(f"    [portfolio] S22 prune: planned without the weakest surface "
+                      f"({len(c)} bar(s), {m.get('src')}) at ({m['cx']:.2f}, {m['cy']:.2f}); other bars kept")
+                return p
+        return None
 
     def _plan_v3(self, sx, sy, gx, gy, sl, gl, deadlock):
         """v2 planning on the map plus stuck memory; ESCAPE after a watchdog
@@ -537,8 +885,23 @@ class PortfolioPlanner(MultiLayerPlanner):
         global _escape_request
         esc = deadlock or _escape_request
         tried = []
-        for kind in ladder():
-            saved = self._with_memory(kind) if kind != 'none' else None
+        self._relief_start = (sx, sy)                  # AHPPA-S7B
+        son = SONAR_PTS is not None and len(SONAR_PTS) > 0           # AHPPA-S8
+        steps = [(k, son) for k in ladder()] + ([('none', 'thin')] if son and SONAR_THIN else []) + ([('none', False)] if son else [])   # AHPPA-S20
+        if PRUNE and len(ladder()) > 1 and ladder()[0] == 'bar':          # AHPPA-S22
+            steps = steps[:1] + [('prune', son)] + steps[1:]
+        for kind, use_sonar in steps:
+            if kind == 'prune':                                            # AHPPA-S22
+                p = self._plan_pruned(sx, sy, gx, gy, sl, gl, esc, use_sonar)
+                tried.append(kind)
+                if p:
+                    break
+                continue
+            if use_sonar == 'thin':                                   # AHPPA-S20
+                print('    [portfolio] sonar layer sealed every route; planning with it thinned')
+            if not use_sonar and son:
+                print('    [portfolio] sonar layer sealed every route; planning without it')
+            saved = self._with_memory(kind, use_sonar) if (kind != 'none' or use_sonar or VERIFIED) else None
             try:
                 p = self._plan_v2(sx, sy, gx, gy, sl, gl, esc)
             finally:
@@ -563,10 +926,51 @@ class PortfolioPlanner(MultiLayerPlanner):
         gl = sl if goal_layer is None else int(goal_layer)
         gl = max(0, min(L - 1, gl))
         deadlock = bool(WATCHDOG.tripped)
-        if V3:
-            return self._plan_v3(sx, sy, gx, gy, sl, gl, deadlock)
-        if V2:
-            return self._plan_v2(sx, sy, gx, gy, sl, gl, deadlock)
+        base = (list(self.layer_grids), self._grids)                     # AHPPA-S28c
+        for rung in (('full',) if not PEOPLE else ('full', 'now', 'off')):   # S28e: 'off' = yield reflex only
+            self.layer_grids, self._grids = list(base[0]), base[1]
+            if rung == 'full':
+                self._apply_people(sx, sy, gx, gy)            # AHPPA-S28
+            elif rung == 'off':
+                print('    [people] still sealed; planning without the keep-out (yield reflex only)')
+                STATS['people_off'] = STATS.get('people_off', 0) + 1
+            else:
+                print("    [people] keep-out sealed every route; planning round current positions only")
+                STATS['people_now'] = STATS.get('people_now', 0) + 1
+                self._apply_people(sx, sy, gx, gy, pred=(0.0,), extra=0.25 - self.safety_margin_m + 0.44)
+            if SLAB_IDX and VZONES:                        # AHPPA-S28d: slabs are solid outside the zones
+                H, W, res = self.height, self.width, self.resolution
+                xs = self.origin_x + (np.arange(W) + 0.5) * res
+                ys = self.origin_y + (np.arange(H) + 0.5) * res
+                inz = np.zeros((H, W), dtype=bool)
+                for x0, y0, x1, y1 in VZONES:
+                    inz |= ((ys[:, None] >= y0) & (ys[:, None] <= y1)) & ((xs[None, :] >= x0) & (xs[None, :] <= x1))
+                g = np.asarray(self._grids, dtype=bool).copy()
+                lg = list(self.layer_grids)
+                for i in SLAB_IDX:
+                    if 0 <= i < L:
+                        g[i] |= ~inz
+                        lg[i] = np.where(inz, lg[i], 1).astype(np.asarray(lg[i]).dtype)
+                self._grids, self.layer_grids = g, lg
+            if STOREY_LOCK:                                # AHPPA-S28b
+                lo = max([i for i in STOREY_LOCK if i < min(sl, gl)], default=-1) + 1
+                hi = min([i for i in STOREY_LOCK if i > max(sl, gl)], default=L) - 1
+                if lo > 0 or hi < L - 1:
+                    self.layer_grids = [np.ones_like(np.asarray(g)) if (i < lo or i > hi) else g
+                                        for i, g in enumerate(self.layer_grids)]
+                    g = np.asarray(self._grids, dtype=bool).copy()
+                    g[:lo] = True; g[hi + 1:] = True
+                    self._grids = g
+            if V3:
+                p = self._plan_v3(sx, sy, gx, gy, sl, gl, deadlock)
+            elif V2:
+                p = self._plan_v2(sx, sy, gx, gy, sl, gl, deadlock)
+            else:
+                break
+            if p:
+                return p
+        if V3 or V2:
+            return p
         if RACE and not deadlock:
             mode, tight = RACE_MODE, 0.0              # no prediction needed
         else:

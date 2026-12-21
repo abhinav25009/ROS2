@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AHPPA item 1: x500_depth_360 + cage (collision only, so the VIO cameras never see it)
+     + forward grey-scale stereo pair (baseline 0.10 m) for OpenVINS.
+     cam0 = left (y +0.05), cam1 = right (y -0.05). Camera link axes: x forward, y left, z up.
+     Resolution / rate kept low for the 4-core VM; change width/height/update_rate together with
+     vio_code/openvins/x500_vio/kalibr_imucam_chain.yaml. -->
+<sdf version="1.9">
+  <model name="x500_vio_cage">
+    <include merge="true">
+      <uri>model://x500_depth_360</uri>
+    </include>
+
+    <link name="cage_link">
+      <pose relative_to="base_link">0 0 0.06 0 0 0</pose>
+      <inertial>
+        <mass>0.15</mass>
+        <inertia><ixx>0.0075</ixx><iyy>0.0075</iyy><izz>0.0145</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+      </inertial>
+      <collision name="cage_collision">
+        <geometry><cylinder><radius>0.44</radius><length>0.12</length></cylinder></geometry>
+        <surface>
+          <friction><ode><mu>0.1</mu><mu2>0.1</mu2></ode></friction>
+          <bounce><restitution_coefficient>0.2</restitution_coefficient><threshold>0.05</threshold></bounce>
+        </surface>
+      </collision>
+    </link>
+    <joint name="CageJoint" type="fixed">
+      <parent>base_link</parent>
+      <child>cage_link</child>
+    </joint>
+
+    <link name="vio_cam_link">
+      <pose relative_to="base_link">0.15 0 0.10 0 0 0</pose>
+      <inertial>
+        <mass>0.02</mass>
+        <inertia><ixx>1e-06</ixx><iyy>1e-06</iyy><izz>1e-06</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+      </inertial>
+      <sensor name="vio_cam0" type="camera">
+        <gz_frame_id>vio_cam0</gz_frame_id>
+        <pose>0 0.05 0 0 0 0</pose>
+        <camera><visibility_mask>4294967293</visibility_mask>
+          <horizontal_fov>1.5</horizontal_fov>
+          <image><width>320</width><height>240</height><format>L8</format></image>
+          <clip><near>0.1</near><far>30</far></clip>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.007</stddev></noise>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>20</update_rate>
+        <visualize>false</visualize>
+        <topic>vio_cam0</topic>
+      </sensor>
+      <sensor name="vio_cam1" type="camera">
+        <gz_frame_id>vio_cam1</gz_frame_id>
+        <pose>0 -0.05 0 0 0 0</pose>
+        <camera><visibility_mask>4294967293</visibility_mask>
+          <horizontal_fov>1.5</horizontal_fov>
+          <image><width>320</width><height>240</height><format>L8</format></image>
+          <clip><near>0.1</near><far>30</far></clip>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.007</stddev></noise>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>20</update_rate>
+        <visualize>false</visualize>
+        <topic>vio_cam1</topic>
+      </sensor>
+    </link>
+    <joint name="VioCamJoint" type="fixed">
+      <parent>base_link</parent>
+      <child>vio_cam_link</child>
+    </joint>
+  </model>
+</sdf>

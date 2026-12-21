@@ -73,6 +73,34 @@ if _os.environ.get('AHPPA_PORTFOLIO', '0') not in ('0', '', 'false'):
     print('  [portfolio] AHPPA planner portfolio ACTIVE')
 else:
     _ahppa = None
+# Stage 2: learned contact detector / localiser (numpy-only model in ahppa/s2_model.npz)
+S2_DETECT = _os.environ.get('AHPPA_S2_DETECT', 'rule').strip().lower()
+S2_LOCALISE = _os.environ.get('AHPPA_S2_LOCALISE', '0') not in ('0', '', 'false')
+if S2_DETECT == 'learned' or S2_LOCALISE:
+    _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'ahppa'))
+    from contact_model import ContactModel as _ContactModel
+    print(f'  [s2] learned contact model: detect={S2_DETECT} localise={S2_LOCALISE}')
+
+
+# AHPPA-S3 robustness knobs (all default off)
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), 'core'))
+from realism import PoseDrift as _PoseDrift
+S3_DRIFT = _PoseDrift()
+S3_DELAY_S = float(_os.environ.get('AHPPA_CMD_DELAY_MS', '0')) / 1000.0
+S3_LOOKAHEAD = float(_os.environ.get('AHPPA_LOOKAHEAD', '0.3'))
+# AHPPA-S4 safety layer (default off)
+S4_SAFETY = _os.environ.get('AHPPA_SAFETY', '0') not in ('0', '', 'false')
+# AHPPA-S8: ultrasonic layer and suspected-glass slowdown
+S8_SONAR = _os.environ.get('AHPPA_SONAR', '0') not in ('0', '', 'false')
+S8_SLOW = _os.environ.get('AHPPA_SONAR_SLOW', '0') not in ('0', '', 'false')
+if S8_SONAR or S8_SLOW:
+    _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'ahppa'))
+    from sonar_layer import SonarLayer as _SonarLayer, slowdown_cap as _slowdown_cap
+S4_SAFETY_MODE = 'lite' if _os.environ.get('AHPPA_SAFETY', '0') == 'lite' else 'full'  # AHPPA-S7A
+if S4_SAFETY:
+    _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'ahppa'))
+    from safety import SafetyGuard as _SafetyGuard
+    print(f'  [safety] Stage 4 safety layer ACTIVE ({S4_SAFETY_MODE})')
 
 
 def densify_path(path, spacing=0.1):
@@ -714,11 +742,17 @@ class AutonomousNavigator(Node):
         #   --ros-args -p world:=house_3room
         self.declare_parameter('world', 'house_2floor')
         world = str(self.get_parameter('world').value)
+        self._dv_init()                                          # AHPPA-S15
         self._viz_world = world
 
         # ── Subscribers ──
+        # AHPPA-S6: pose source. Gazebo ground truth by default; /ahppa/pose (PX4 EKF2,
+        # see core/px4_pose_bridge.py) on hardware and in hardware rehearsals.
+        self.declare_parameter('pose_topic', '')
+        pose_topic = str(self.get_parameter('pose_topic').value) or f'/world/{world}/dynamic_pose/info'
+        print(f'  [pose] position source: {pose_topic}')
         self.gz_sub = self.create_subscription(
-            TFMessage, f'/world/{world}/dynamic_pose/info',
+            TFMessage, pose_topic,
             self.gz_pose_cb, qos)
         self.odom_sub = self.create_subscription(
             VehicleOdometry, '/fmu/out/vehicle_odometry',
@@ -816,12 +850,16 @@ class AutonomousNavigator(Node):
         self.WP_REACH_DIST = 0.25    # Slightly more forgiving (was 0.15)
         self.SCAN_WP_REACH = 0.5     # Distance to consider scan position reached
         self.YAW_STEP = 0.03         # Slower rotation = better scan quality (was 0.04)
-        self.SAFETY_MARGIN = 0.40     # Obstacle inflation for A* (was 0.20)
+        self.SAFETY_MARGIN = float(os.environ.get('AHPPA_SAFETY_MARGIN', '0.40'))  # Obstacle inflation for A* (was 0.20)
+        # Stage 1 (2026-12-05): the 0.44 m cage is wider than the bare x500, so
+        # with the 0.40 m margin a caged drone scraped mapped walls. Caged
+        # flights set AHPPA_SAFETY_MARGIN=0.55 and AHPPA_BODY_R=0.44.
         # Doorway clearance: 2.5m - 2*(0.075 wall + 0.40 inflate) = 1.55m gap
 
         # Stability: velocity clamping + yaw smoothing
         self.MAX_NAV_DELTA = 1.5     # Max target distance from drone (metres)
         self.current_yaw = 0.0       # Smoothed yaw angle (radians)
+        self._people_init()                                       # AHPPA-S28
         self.YAW_SMOOTH = 0.15       # Yaw interpolation factor (0=no turn, 1=snap)
         self.ALT_SMOOTH = 0.10       # Altitude interpolation factor
         self.MAX_ALT_DELTA = 0.5     # Max altitude change per tick (metres)
@@ -841,6 +879,32 @@ class AutonomousNavigator(Node):
         self._stuck_wps = None        # the waypoint list the history belongs to
         self._tilt_hist = []          # (t, tilt_deg, x, y, z), last IMPACT_HIST_S
         self._recover = None          # dict(target ENU, until) while backing off
+        # ── Stage 2: learned contact model ──
+        self._s2, self._last_sp_ned, self._s2_last, self._s2_hist = None, None, -1e9, []
+        if S2_DETECT == 'learned' or S2_LOCALISE:
+            self._s2 = _ContactModel(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ahppa',
+                                                  's2_model.npz'), cage=self.BODY_R > 0.42)
+            print(f'  [s2] model loaded: threshold {self._s2.thr:.2f}, cage={self.BODY_R > 0.42}')
+
+        # ── AHPPA-S4 safety layer ──
+        self._safe = _SafetyGuard(body_r=self.BODY_R, mode=S4_SAFETY_MODE) if S4_SAFETY else None
+        # AHPPA-S8
+        self.yaw_enu = 0.0
+        self._sonar = _SonarLayer() if S8_SONAR else None
+        self._sonar_r, self._sonar_v, self._s8_slow_ticks, self._s8_replans, self._s8_tprint = None, -1, 0, 0, -1e9
+        if S8_SONAR or S8_SLOW:
+            from std_msgs.msg import Float32MultiArray as _F32A
+            self.create_subscription(_F32A, '/sonar/ranges', self._sonar_cb, 10)
+            print(f'  [sonar] layer {"ON" if S8_SONAR else "off"}, suspected-glass slowdown {"ON" if S8_SLOW else "off"}')
+        # AHPPA-S7A: on hardware (pose from PX4) the estimate can keep streaming while EKF2 has
+        # stopped fusing vision (dead reckoning). Treat that like stale odometry: hold, then land.
+        self._ev_ok = True
+        if S4_SAFETY and pose_topic != f'/world/{world}/dynamic_pose/info':
+            from px4_msgs.msg import EstimatorStatusFlags as _ESF
+            self.create_subscription(_ESF, '/fmu/out/estimator_status_flags', self._esf_cb, qos)
+            print('  [safety] watching EKF2 vision fusion (estimator_status_flags.cs_ev_pos)')
+        self._safe_why, self._safe_mem, self._t_odom, self._safe_landing = None, 0, None, False
+        self._safe_tprint = -1e9
 
         # ── Control timer: 20 Hz ──
         self.create_timer(0.05, self.control_loop)
@@ -872,18 +936,39 @@ class AutonomousNavigator(Node):
             if 'x500' in tf.child_frame_id.lower():
                 t = tf.transform.translation
                 self.gz_pos = np.array([t.x, t.y, t.z])
+                if S3_DRIFT.on:  # AHPPA-S3
+                    dx, dy = S3_DRIFT.offset(self.get_clock().now().nanoseconds / 1e9, jitter=True)
+                    self.gz_pos = self.gz_pos + np.array([dx, dy, 0.0])
                 return
         if msg.transforms:
             t = msg.transforms[0].transform.translation
             self.gz_pos = np.array([t.x, t.y, t.z])
 
+    def _sonar_cb(self, msg):  # AHPPA-S8
+        self._sonar_r = np.array(msg.data, dtype=float)
+        if self._sonar is not None and self.gz_pos is not None and self.gz_pos[2] > 0.5:
+            self._sonar.update((float(self.gz_pos[0]), float(self.gz_pos[1])), self.yaw_enu, self._sonar_r)
+            if _ahppa is not None:
+                _ahppa.SONAR_PTS = self._sonar.occupied_points()
+
     def odom_cb(self, msg):
         self.px4_pos = np.array([msg.position[0], msg.position[1], msg.position[2]])
+        if getattr(self, '_safe', None) is not None and getattr(self, '_ev_ok', True):  # AHPPA-S4/S7A
+            self._t_odom = self._now()
         w, x, y, z = (float(v) for v in msg.q)
         if not math.isnan(w):
+            # AHPPA-S8: heading in the map (ENU) frame, from PX4's NED/FRD attitude
+            self.yaw_enu = math.pi / 2 - math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
             # angle between the body z axis and the world vertical
             c = max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))
             self.tilt_deg = math.degrees(math.acos(c))
+            # AHPPA-S12: thrust = -body z; NED (n, e) -> ENU (e, n)
+            self._thrust_xy = (-2.0 * (y * z - w * x), -2.0 * (x * z + w * y))
+            if self._s2 is not None:
+                roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+                pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+                self._s2.push(msg.timestamp / 1e6, msg.position, msg.velocity, roll, pitch,
+                              msg.angular_velocity, self._last_sp_ned)
 
     def map_cb(self, msg):
         """Store the latest projected OccupancyGrid from OctoMap and update planner cache."""
@@ -930,6 +1015,9 @@ class AutonomousNavigator(Node):
 
         print(f"\n🎯  Goal received: ({gx:.2f}, {gy:.2f})")
         print(f"   Drone is at: ({self.gz_pos[0]:.2f}, {self.gz_pos[1]:.2f}, z={self.gz_pos[2]:.2f})")
+        if getattr(self, '_home_xy', None) is None:      # AHPPA-S9: the start, for reposition
+            self._home_xy = (float(self.gz_pos[0]), float(self.gz_pos[1]))
+            self._repo_goal, self._repo_mem, self._repo_n = None, 0, 0
 
         # Try 2.5D planning if 3D data is available, else fall back to 2D
         path = None
@@ -995,6 +1083,50 @@ class AutonomousNavigator(Node):
         t = self.get_clock().now().nanoseconds / 1e9
         return t if t > 0.0 else time.monotonic()
 
+    RETRY_EVERY_S = 3.0      # no path: hover and replan this often ...
+    RETRY_WINDOW_S = float(os.environ.get('AHPPA_RETRY_WINDOW_S', '60'))   # ... for this long before giving the goal up (AHPPA-S28h: env)
+
+    def _diagnose_no_path(self):
+        """Log what the map holds near the drone and the goal when no path is
+        found (Stage 1: five v3.1 flights gave up with start AND goal 'in
+        obstacle', one before any contact)."""
+        try:
+            import numpy as _np
+            V = self.octomap_3d.voxel_centers
+            pts = {'drone': (float(self.gz_pos[0]), float(self.gz_pos[1]), float(self.gz_pos[2]))}
+            if self.goal_xy is not None:
+                pts['goal'] = (float(self.goal_xy[0]), float(self.goal_xy[1]), float(self.gz_pos[2]))
+            mem = len(getattr(_ahppa, 'MEMORY', []) or []) if _ahppa is not None else 0
+            print(f"  🔎 [diag] no path: {0 if V is None else len(V)} occupied voxels, {mem} remembered contacts, "
+                  f"remembered-only voxels {getattr(self.octomap_3d, 'remembered_only', '?')}")
+            try:                                        # AHPPA-S13 dump
+                ld = os.environ.get('AHPPA_LOG_DIR')
+                if ld and V is not None:
+                    self._np_k = getattr(self, '_np_k', 0) + 1
+                    mm = self.octomap_3d.memory_only_mask()
+                    g = self.occupancy_grid.info
+                    _np.savez_compressed(f"{ld}/nopath_{self._np_k:02d}.npz", V=V,
+                        mem=(mm if mm is not None else _np.zeros(len(V), bool)),
+                        drone=_np.array(pts['drone']), goal=_np.array(pts.get('goal', (_np.nan,) * 3)),
+                        t=self._now(), grid=_np.array([g.origin.position.x, g.origin.position.y,
+                                                       g.resolution, g.width, g.height]),
+                        margin=self.SAFETY_MARGIN)
+            except Exception as e:
+                print(f"  🔎 [diag] dump failed: {e}")
+            if V is None or not len(V):
+                return
+            for k, (x, y, z) in pts.items():
+                d = _np.hypot(V[:, 0] - x, V[:, 1] - y)
+                for r in (0.5, 1.0):
+                    m = d <= r
+                    band = m & (_np.abs(V[:, 2] - z) <= 0.3)
+                    zs = V[m, 2]
+                    print(f"  🔎 [diag] {k} ({x:.2f}, {y:.2f}, {z:.2f}): within {r:.1f} m {int(m.sum())} voxels "
+                          f"({int(band.sum())} in the +/-0.3 m band)"
+                          + (f", z {zs.min():.2f}..{zs.max():.2f}" if m.any() else ""))
+        except Exception as e:
+            print(f"  🔎 [diag] failed: {e}")
+
     def _set_state(self, new_state):
         """Change navigator state and broadcast it on /nav_state (latched)."""
         self.state = new_state
@@ -1006,6 +1138,21 @@ class AutonomousNavigator(Node):
         """True (and the vehicle killed) once tilt stays past the limit."""
         if self.state in ('INIT', 'CRASHED'):
             return self.state == 'CRASHED'
+        _low = (self.gz_pos is not None and float(self.gz_pos[2]) < 0.35 and self.tilt_deg > 30.0
+                and self.state in ('NAVIGATING', 'EXPLORING', 'READY', 'RETRY_WAIT')
+                and not getattr(self, '_safe_landing', False))                    # AHPPA-S18c
+        if _low:
+            _n = self._now()
+            self._low_since = getattr(self, '_low_since', None) or _n
+            if _n - self._low_since >= 1.0:
+                print(f"\n  💥 CRASH: fell, tilt {self.tilt_deg:.0f}° at z {float(self.gz_pos[2]):.2f} m for 1 s "
+                      f"- force-disarming, no further setpoints or replans.")
+                self._send_command(400, param1=0.0, param2=21196.0)
+                self.waypoints, self.goal_xy, self.goal_layer = [], None, None
+                self._set_state('CRASHED')
+                return True
+        else:
+            self._low_since = None
         if self.tilt_deg < self.CRASH_TILT_DEG:
             self._tilt_since = None
             return False
@@ -1022,8 +1169,104 @@ class AutonomousNavigator(Node):
         self.waypoints = []
         self.goal_xy = None
         self.goal_layer = None
+        if getattr(self, '_safe', None) is not None:
+            print(f'  🛡️  [safety] ticks cut per rule: {self._safe.counts}')
         self._set_state('CRASHED')
         return True
+
+    # ── AHPPA-S4 safety layer ────────────────────────────────────────────
+    def _esf_cb(self, msg):
+        ok = bool(msg.cs_ev_pos)
+        if ok != self._ev_ok:
+            print(f"  🛡️  [safety] EKF2 vision fusion {'back' if ok else 'LOST'}")
+        self._ev_ok = ok
+
+    def _safety_tick(self):
+        """Stale odometry -> hold, then land. Feeds contact alarms to the guard.
+        True when this tick's setpoint has been sent here."""
+        now = self._now()
+        mem = len(getattr(_ahppa, 'MEMORY', []) or []) if _ahppa is not None else 0
+        if mem > self._safe_mem or self._recover is not None:
+            self._safe.contact(now)
+        self._safe_mem = mem
+        if self._safe_landing:
+            self._resume_check(now)                                                  # AHPPA-S19b
+            return True     # AHPPA-S7A: a safety landing is final unless AHPPA_RESUME=1
+        st = self._safe.odom_state(now, self._t_odom if self._t_odom is not None else now)
+        if st == 'ok' or self.state not in ('NAVIGATING', 'RETRY_WAIT'):
+            return False
+        if st == 'land' and not self._safe_landing:
+            print('  🛡️  [safety] no valid odometry for 3 s - LANDING')
+            if self.goal_xy is not None:                                             # AHPPA-S19b
+                _gz = Z_LAYERS[self.goal_layer] if self.goal_layer is not None else self.ALTITUDE
+                self._resume_goal = (float(self.goal_xy[0]), float(self.goal_xy[1]), float(_gz))
+            self._send_command(21)
+            self._safe_landing = True
+        elif st == 'hold':
+            self._send_position(self.px4_pos[0], self.px4_pos[1], -self.current_alt, yaw=self.current_yaw)
+        return True
+
+    RESUME = os.environ.get('AHPPA_RESUME', '0') == '1'                          # AHPPA-S19b
+    RESUME_OK_S = float(os.environ.get('AHPPA_RESUME_OK_S', '5'))
+    RESUME_MAX = int(os.environ.get('AHPPA_RESUME_MAX', '2'))
+
+    def _resume_check(self, now):
+        if not self.RESUME or getattr(self, '_resume_goal', None) is None:
+            return
+        if getattr(self, '_resumes', 0) >= self.RESUME_MAX:
+            return
+        st = self._safe.odom_state(now, self._t_odom if self._t_odom is not None else now)
+        if st != 'ok':
+            self._resume_ok = None
+            return
+        self._resume_ok = getattr(self, '_resume_ok', None) or now
+        if now - self._resume_ok < self.RESUME_OK_S or float(self.gz_pos[2]) > 0.35:
+            return
+        self._resumes = getattr(self, '_resumes', 0) + 1
+        g = self._resume_goal
+        print(f"  🔄 [resume] odometry valid for {now - self._resume_ok:.0f} s on the ground - taking off again "
+              f"to resume goal ({g[0]:.2f}, {g[1]:.2f}) [{self._resumes}/{self.RESUME_MAX}]")
+        self._safe_landing, self._resume_ok = False, None
+        self._resume_pending = g
+        self.EXPLORE_ON_START = False
+        self._set_state('INIT')
+
+    def _resume_tick(self):
+        g = getattr(self, '_resume_pending', None)
+        if g is None or self.state != 'READY' or float(self.gz_pos[2]) < self.ALTITUDE - 0.3:
+            return False
+        self._resume_pending = None
+        m = PoseStamped()
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = g
+        print(f"  🔄 [resume] airborne again at z {float(self.gz_pos[2]):.2f} m - re-sending the goal")
+        self.goal_cb(m)
+        return True
+
+    def _safety_filter(self, dx, dy):
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        # horizontal distance to mapped voxels within +-0.25 m of flight height (floor and
+        # ceiling excluded; +-0.4 m reached the 2.75 m ceiling from the 2.4 m layer)
+        d_map = None
+        pts = getattr(self.octomap_3d, 'voxel_centers', None)
+        if pts is not None and len(pts):
+            z = float(self.gz_pos[2])
+            band = pts[np.abs(pts[:, 2] - z) <= 0.25]
+            if len(band):
+                d_map = float(np.sqrt(((band[:, :2] - (x, y)) ** 2).sum(1)).min())
+        segs = []
+        if _ahppa is not None and getattr(_ahppa, 'V3', False):
+            try:
+                segs = _ahppa.memory_segments()
+            except Exception:
+                segs = []
+        c = self._safe.clearance(x, y, d_map, segs)
+        dx, dy, why = self._safe.filter(self.gz_pos, (dx, dy), self._now(), self.tilt_deg, c)
+        now = self._now()
+        if why and (why != self._safe_why or now - self._safe_tprint > 5.0):
+            print(f'  🛡️  [safety] {why}: lead cut to {math.hypot(dx, dy):.2f} m '
+                  f'(clearance {c:.2f} m, tilt {self.tilt_deg:.0f}°)')
+            self._safe_why, self._safe_tprint = why, now
+        return dx, dy
 
     def control_loop(self):
         if self.px4_pos is None or self.gz_pos is None:
@@ -1037,15 +1280,30 @@ class AutonomousNavigator(Node):
 
         # Always send heartbeat when airborne
         self._heartbeat()
+        if self._safe is not None and self._safety_tick():  # AHPPA-S4
+            return
 
         if self.state == 'EXPLORING':
             self._explore_step()
 
         elif self.state == 'NAVIGATING':
+            if self._people_tick():                               # AHPPA-S28
+                return
+            if self._exp_watch():                                 # AHPPA-S18b
+                return
             if _ahppa is not None:
                 if self._recovering():
                     return                 # backing off after an impact
-                if self._impact():
+                if S2_DETECT == 'learned':
+                    if self._learned_contact():
+                        return
+                elif self._impact():
+                    return
+                if self._press():          # AHPPA-S12
+                    return
+                if self._dv_step():        # AHPPA-S15: it replanned (verify / confirm / reject)
+                    return
+                if self._rp_step():        # AHPPA-S21: re-probe an old wall
                     return
                 _ahppa.observe(*self.gz_pos, goal_active=True)
                 if _ahppa.deadlock_edge():
@@ -1053,16 +1311,28 @@ class AutonomousNavigator(Node):
                           f"{_ahppa.WATCHDOG.min_disp:.2f} m in "
                           f"{_ahppa.WATCHDOG.window_s:.1f} s — replanning in ESCAPE")
                     h = self._stuck_heading()
-                    if h is not None and self.gz_pos[2] >= self.STUCK_MIN_Z:
-                        _ahppa.report_stuck(self.gz_pos[0], self.gz_pos[1], *h, source='watchdog')
+                    if h is not None and self.gz_pos[2] >= self.STUCK_MIN_Z and self.ABLATION != 'react':
+                        self._report_unmapped(h, 'watchdog')
                     self._replan()
                     return
-                if self._fast_stuck():
+                if S2_DETECT != 'learned' and self._fast_stuck():
                     self._replan()
                     return
             self._navigate_step()
 
+        elif self.state == 'RETRY_WAIT':
+            if _ahppa is not None:
+                _ahppa.observe(*self.gz_pos, goal_active=False)   # a commanded hover, not a deadlock
+            self._send_position(self.px4_pos[0], self.px4_pos[1], -self.current_alt, yaw=self.current_yaw)
+            if self._now() >= self._retry['until']:
+                self._set_state('NAVIGATING')
+                self._replan()
+
         elif self.state == 'READY':
+            if self._resume_tick():                               # AHPPA-S19b
+                return
+            if self._exp_tick():                                  # AHPPA-S18
+                return
             if _ahppa is not None:
                 _ahppa.observe(*self.gz_pos, goal_active=False)
             # Hover in place, at the altitude of the last goal reached
@@ -1446,6 +1716,15 @@ class AutonomousNavigator(Node):
     FAST_STUCK_S = 1.5       # v3: commanded forward but moved less than
     FAST_STUCK_M = 0.10      # FAST_STUCK_M (3D) in FAST_STUCK_S of sim time
     STUCK_MIN_Z = 0.5        # v3: no stuck barrier below this altitude (on the ground)
+    # v3 MAPPED-OBSTACLE GUARD (Stage 1, 2026-12-05): a stop that a MAPPED
+    # obstacle explains is not evidence of an unseen one. In two_panes (caged)
+    # the drone was pressed into a visible room corner and the stuck detector
+    # wrote 41 barriers there. If octomap voxels at flight height lie within
+    # BODY_R + STUCK_GUARD_M ahead (within STUCK_GUARD_DEG of the heading), no
+    # barrier is written; the drone just replans.
+    BODY_R = float(os.environ.get('AHPPA_BODY_R', '0.30'))
+    STUCK_GUARD_M = 0.25
+    STUCK_GUARD_DEG = 60.0
 
     IMPACT_TILT_DEG = 10.0   # v3: tilt past this ...
     CALM_TILT_DEG = 5.0      # ... after IMPACT_CALM_S below this = a bump
@@ -1486,6 +1765,9 @@ class AutonomousNavigator(Node):
                 return False
             hx, hy = h
         n = math.hypot(hx, hy)
+        if self._departing(pre[2], pre[3], hx, hy):   # AHPPA-S10
+            self._tilt_hist = []
+            return False
         print(f"  💢 [v3] IMPACT: tilt {pre[1]:.1f} -> {self.tilt_deg:.1f}° near "
               f"({pre[2]:.2f}, {pre[3]:.2f}) moving ({hx / n:+.2f}, {hy / n:+.2f}) — "
               f"something the map does not hold")
@@ -1494,6 +1776,12 @@ class AutonomousNavigator(Node):
         # normal. Glass flight 3: grazing the pane while flying ALONG it, the
         # heading was +y but the bounce went mostly -x, away from the glass;
         # backing off opposite the heading kept it scraping and it flipped.
+        if self.ABLATION == 'memory':
+            print("  [v3] ablation=memory: barrier written, no hold or back-off - replanning now")
+            _ahppa.report_stuck(pre[2], pre[3], hx / n, hy / n, source='impact')
+            self._tilt_hist = []
+            self._replan()
+            return True
         self._recover = dict(phase='bounce', t0=now, until=now + self.BOUNCE_S,
                              pre=pre, heading=(hx / n, hy / n),
                              start=(x, y), target=(x, y, pre[4]))
@@ -1501,7 +1789,34 @@ class AutonomousNavigator(Node):
         self._recovering()
         return True
 
+    # AHPPA-S10: an "impact" right after a contact, at the same place, while moving away
+    # from it is the drone's own departure manoeuvre, not a new obstacle.
+    DEPART = os.environ.get('AHPPA_V3_DEPART', '0') == '1'
+    DEPART_R, DEPART_S, DEPART_COS = 1.0, 8.0, 0.3
+
+    def _departing(self, x, y, hx, hy):
+        if not self.DEPART or not getattr(_ahppa, 'MEMORY', None):
+            return False
+        m = _ahppa.MEMORY[-1]
+        lx, ly = m['cx'] - m['hx'] * _ahppa.BAR_D, m['cy'] - m['hy'] * _ahppa.BAR_D
+        n = math.hypot(hx, hy)
+        if n < 1e-6:
+            return False
+        near = math.hypot(x - lx, y - ly) < self.DEPART_R
+        recent = _ahppa.CLOCK() - m['t'] < self.DEPART_S
+        away = (hx * m['hx'] + hy * m['hy']) / n < self.DEPART_COS
+        if near and recent and away:
+            print(f"  ↩️ [v3-S10] tilt while leaving the last contact at ({lx:.2f}, {ly:.2f}), "
+                  f"heading ({hx / n:+.2f}, {hy / n:+.2f}) — own departure, not a new impact")
+            return True
+        return False
+
     BOUNCE_S = 0.3           # v3: watch the bounce this long to find the surface normal
+
+    # Ablation (Stage 1): AHPPA_V3_ABLATION = "" (full v3/v3.1), "react" (detect,
+    # hold and back off, but remember nothing) or "memory" (detect and write the
+    # barrier, but replan at once without holding or backing off).
+    ABLATION = os.environ.get('AHPPA_V3_ABLATION', '').strip().lower()
 
     def _bounce_done(self, r, now):
         """End of the bounce phase: barrier across the HEADING, back off
@@ -1510,11 +1825,16 @@ class AutonomousNavigator(Node):
         swing dominates it. Every first contact in the flights was head-on,
         where the heading is exact.)"""
         pre, (hx, hy) = r['pre'], r['heading']
+        if S2_LOCALISE and not r.get('s2'):
+            hx, hy = self._s2_heading((hx, hy))
         nx, ny = -hx, -hy
         b = math.hypot(self.gz_pos[0] - r['start'][0], self.gz_pos[1] - r['start'][1])
         print(f"  [v3] bounced {b:.2f} m; barrier across the heading, backing off "
               f"{self.RECOVER_BACK_M:.1f} m")
-        _ahppa.report_stuck(pre[2], pre[3], -nx, -ny, source='impact')
+        if self.ABLATION == 'react':
+            print("  [v3] ablation=react: backing off without writing a barrier")
+        else:
+            _ahppa.report_stuck(pre[2], pre[3], -nx, -ny, source='impact')
         r.update(phase='back', until=now + self.RECOVER_MIN_S,
                  target=(pre[2] + nx * self.RECOVER_BACK_M, pre[3] + ny * self.RECOVER_BACK_M, pre[4]))
 
@@ -1558,6 +1878,551 @@ class AutonomousNavigator(Node):
         self._send_position(self.px4_pos[0] + dy, self.px4_pos[1] + dx, -tz, yaw=self.current_yaw)
         return True
 
+    # AHPPA-S12: sustained press (see patch_s12.py)
+    PRESS = os.environ.get('AHPPA_V3_PRESS', '0') == '1'
+    PRESS_TILT_DEG = float(os.environ.get('AHPPA_PRESS_TILT', '8.0'))
+    PRESS_S = float(os.environ.get('AHPPA_PRESS_S', '2.0'))
+
+    def _press(self):
+        if not self.PRESS or not getattr(_ahppa, 'V3', False) or not self.waypoints or self.gz_pos is None:
+            self._press_t0 = None
+            return False
+        if self.gz_pos[2] < self.STUCK_MIN_Z or self.tilt_deg < self.PRESS_TILT_DEG:
+            self._press_t0 = None
+            return False
+        now = self._now()
+        if getattr(self, '_press_t0', None) is None:
+            self._press_t0 = now
+            return False
+        if now - self._press_t0 < self.PRESS_S:
+            return False
+        self._press_t0 = None
+        hx, hy = getattr(self, '_thrust_xy', (0.0, 0.0))
+        n = math.hypot(hx, hy)
+        if n < 0.05:
+            h = self._stuck_heading()
+            if h is None:
+                return False
+            hx, hy = h
+            n = math.hypot(hx, hy)
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        print(f"  🫸 [v3-S12] PRESS: tilt >= {self.PRESS_TILT_DEG:.0f}° for {self.PRESS_S:.1f} s "
+              f"(now {self.tilt_deg:.1f}°) at ({x:.2f}, {y:.2f}), leaning ({hx / n:+.2f}, {hy / n:+.2f})")
+        _ahppa.report_stuck(x, y, hx / n, hy / n, source='press')
+        self._replan()
+        return True
+
+    # AHPPA-S28: people-aware layer (see stage28_code/patch_s28.py and ahppa/people.py)
+    PEOPLE_ON = os.environ.get('AHPPA_PEOPLE', '0') == '1'
+    PEOPLE_VETO_M = float(os.environ.get('AHPPA_PEOPLE_VETO_M', '1.6'))
+    PEOPLE_YIELD = os.environ.get('AHPPA_PEOPLE_YIELD', '1') == '1'
+
+    def _people_init(self):
+        self._ppl = None
+        if not self.PEOPLE_ON or _ahppa is None:
+            return
+        try:
+            import people as _pp
+        except ImportError:
+            from ahppa import people as _pp
+        self._ppl = _pp.Tracker(int(os.environ.get('AHPPA_SEED', '0')))
+        self._ppl_yield, self._ppl_cool, self._ppl_chk, self._ppl_log, self._ppl_rp = None, -1e9, -1e9, -1e9, -1e9
+        self._ppl_local = []
+        nav, orig = self, _ahppa.report_stuck
+
+        def veto(x, y, hx, hy, source='fast'):
+            z = float(nav.gz_pos[2]) if nav.gz_pos is not None else 0.0
+            nb = nav._ppl.near(x, y, z, nav.PEOPLE_VETO_M)
+            if nb:
+                t = nb[0]
+                print(f"  🚶 [people] stop at ({x:.2f}, {y:.2f}) explained by {t['kind']} {t['name']} "
+                      f"{math.hypot(t['x'] - x, t['y'] - y):.2f} m away - no wall ({source})")
+                _ahppa.STATS['people_veto'] = _ahppa.STATS.get('people_veto', 0) + 1
+                return False
+            return orig(x, y, hx, hy, source=source)
+        _ahppa.report_stuck = veto
+
+        oc = self.octomap_3d
+        occ = oc.is_column_clear
+
+        def clear(x, y, z0, z1, xy_radius=0.3):
+            if occ(x, y, z0, z1, xy_radius=xy_radius):
+                return True
+            for (_, px, py, pz, h) in nav._ppl_local:          # voxels a person left behind
+                if z1 >= pz - 0.3 and z0 <= pz + h + 0.3 and math.hypot(px - x, py - y) < 0.45 + xy_radius:
+                    return True
+            return False
+        oc.is_column_clear = clear
+        print(f"  🚶 [people] people-aware layer ON: detector range {_pp.RANGE:.0f} m, p_det {_pp.P_DET:.2f}, "
+              f"noise {_pp.NOISE:.2f} m, stop veto {self.PEOPLE_VETO_M:.1f} m, yield {'on' if self.PEOPLE_YIELD else 'off'}")
+
+    def _people_on_path(self, tracks, z):
+        prev = (float(self.gz_pos[0]), float(self.gz_pos[1]), z)
+        acc = 0.0
+        for wp in self.waypoints[self.wp_idx:self.wp_idx + 60]:
+            cur = (wp[0], wp[1], wp[2] if len(wp) == 3 else self.ALTITUDE)
+            d = math.dist(prev, cur)
+            n = max(1, int(math.ceil(d / 0.25)))
+            for k in range(1, n + 1):
+                f = k / n
+                qx, qy, qz = (prev[i] + (cur[i] - prev[i]) * f for i in range(3))
+                for t in tracks:
+                    if not (t['z0'] - 0.5 <= qz <= t['z0'] + t['h'] + 0.5):
+                        continue
+                    for dt in (0.0, 0.5, 1.0, 1.5, 2.0):
+                        if math.hypot(qx - t['x'] - t['vx'] * dt, qy - t['y'] - t['vy'] * dt) < t['r'] + 0.44 + 0.2:
+                            return t
+                if acc + d * f > 4.0:
+                    return None
+            acc += d
+            prev = cur
+        return None
+
+    def _people_tick(self):
+        """True when it commanded the drone this tick (yielding, or a replan)."""
+        if self._ppl is None or self.gz_pos is None or self.px4_pos is None:
+            return False
+        now = self._now()
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        tr = self._ppl.update(now, x, y, z)
+        _ahppa.PEOPLE[:] = tr
+        _ahppa.PEOPLE_HIST[:] = [p for p in self._ppl.hist if math.hypot(p[1] - x, p[2] - y) < 12.0]
+        self._ppl_local = [p for p in _ahppa.PEOPLE_HIST if math.hypot(p[1] - x, p[2] - y) < 6.0]
+        if tr and now - self._ppl_log >= 5.0:
+            self._ppl_log = now
+            s = ', '.join(f"{t['name']}@{math.hypot(t['x'] - x, t['y'] - y):.1f}m" for t in tr[:4])
+            print(f"  🚶 [people] tracking {len(tr)}: {s}")
+        yd = self._ppl_yield
+        if yd is not None:
+            if now < yd['until']:
+                self._send_position(yd['nx'], yd['ny'], yd['nz'], yaw=self.current_yaw)
+                return True
+            self._ppl_yield, self._ppl_cool = None, now
+            print('  🚶 [people] clear - replanning')
+            self._replan()
+            return True
+        if self.PEOPLE_YIELD and now - self._ppl_cool > 2.0:
+            for t in tr:
+                if z > t['z0'] + t['h'] + 0.6:
+                    continue                                   # well above the head
+                R = t['r'] + 0.44 + 0.15                       # AHPPA-S28d
+                if (x - t['x']) * t['vx'] + (y - t['y']) * t['vy'] <= 0.0:
+                    continue                                   # not approaching
+                best, bx, by = 1e9, 0.0, 0.0
+                for k in range(7):
+                    px, py = t['x'] + t['vx'] * 0.2 * k, t['y'] + t['vy'] * 0.2 * k
+                    d = math.hypot(x - px, y - py)
+                    if d < best:
+                        best, bx, by = d, px, py
+                if best >= R:
+                    continue
+                ux, uy = x - bx, y - by
+                n = math.hypot(ux, uy)
+                if n < 1e-3:
+                    ux, uy = -t['vy'], t['vx']
+                    n = math.hypot(ux, uy)
+                    if n < 1e-3:
+                        ux, uy, n = 1.0, 0.0, 1.0
+                ux, uy = ux / n, uy / n
+                step, go = 0.7, None                           # AHPPA-S28g: short steps into clear space only
+                for ax, ay in ((ux, uy), (-uy, ux), (uy, -ux)):
+                    if all(self.octomap_3d.is_column_clear(x + ax * f, y + ay * f, z - 0.4, z + 0.4, xy_radius=0.75) for f in (0.35, 0.7)):
+                        go = (ax, ay)
+                        break
+                if go is None:
+                    continue
+                ax, ay = go
+                self._ppl_yield = dict(until=now + 1.5, nx=float(self.px4_pos[0]) + ay * step,
+                                       ny=float(self.px4_pos[1]) + ax * step, nz=float(self.px4_pos[2]))
+                _ahppa.STATS['people_yield'] = _ahppa.STATS.get('people_yield', 0) + 1
+                print(f"  🚶 [people] {t['kind']} {t['name']} will pass {best:.2f} m from the drone - "
+                      f"stepping {step:.1f} m to ({x + ax * step:.2f}, {y + ay * step:.2f})")
+                self._send_position(self._ppl_yield['nx'], self._ppl_yield['ny'], self._ppl_yield['nz'], yaw=self.current_yaw)
+                return True
+        if tr and self.waypoints and now - self._ppl_chk > 0.5 and now - self._ppl_rp > 3.0:
+            self._ppl_chk = now
+            t = self._people_on_path(tr, z)
+            if t is not None:
+                self._ppl_rp = now
+                print(f"  🚶 [people] {t['kind']} {t['name']} will cross the path - replanning round it")
+                self._replan()
+                return True
+        return False
+
+    # AHPPA-S15: detect-then-verify baseline (see stage15_code/patch_dv.py)
+    DV = os.environ.get('AHPPA_DV', '0') == '1'
+    DV_RANGE = float(os.environ.get('AHPPA_DV_RANGE', '4.0'))
+    DV_FOV = math.radians(float(os.environ.get('AHPPA_DV_FOV_DEG', '80')))
+    DV_INC = math.radians(float(os.environ.get('AHPPA_DV_INC_DEG', '60')))
+    DV_P = float(os.environ.get('AHPPA_DV_P', '0.2'))
+
+
+    # AHPPA-S18: exploration through NAVIGATING (see stage18_code/patch_explore.py)
+    EXP = os.environ.get('AHPPA_EXPLORE', '0') == '1'
+    EXP_S = float(os.environ.get('AHPPA_EXPLORE_S', '420'))
+    EXP_WALL = float(os.environ.get('AHPPA_EXPLORE_WALL', '0.6'))
+    EXP_REACH = float(os.environ.get('AHPPA_EXPLORE_REACH', '1.0'))   # AHPPA-S18b
+    EXP_GOAL_S = float(os.environ.get('AHPPA_EXPLORE_GOAL_S', '45'))
+
+    def _exp_watch(self):
+        """AHPPA-S18b: end a frontier goal that is reached-enough or has taken too long."""
+        if not self.EXP or getattr(self, '_exp_done', False) or getattr(self, '_exp_t0', None) is None:
+            return False
+        if self.goal_xy is None or getattr(self, '_exp_gt', None) is None:
+            return False
+        now = self._now()
+        fx, fy = self._exp_goal
+        d = math.hypot(fx - self.gz_pos[0], fy - self.gz_pos[1])
+        why = None
+        if now - self._exp_t0 > self.EXP_S:
+            why = 'budget'
+        elif d < self.EXP_REACH:
+            why = f'within {d:.2f} m'
+        elif now - self._exp_gt > self.EXP_GOAL_S:
+            why = f'{now - self._exp_gt:.0f} s on it'
+        if why is None:
+            return False
+        print(f'  🧭 [explore] frontier ({fx:.2f}, {fy:.2f}) visited ({why}) - next frontier')
+        self._exp_gt = None
+        self.waypoints, self.goal_xy, self.goal_layer = [], None, None
+        self.hold_alt = float(self.gz_pos[2])
+        self._set_state('READY')
+        return True
+
+    def _exp_known(self):
+        g = self.occupancy_grid
+        if g is None:
+            return 0.0
+        d = np.asarray(g.data)
+        return float((d >= 0).sum()) * g.info.resolution ** 2
+
+    def _exp_tick(self):
+        if not self.EXP or getattr(self, '_exp_done', False) or getattr(self, '_home_xy', None) is None:
+            return False
+        now = self._now()
+        if getattr(self, '_exp_t0', None) is None:
+            self._exp_t0, self._exp_t, self._exp_log, self._exp_empty, self._exp_bad, self._exp_n = now, -1e9, -1e9, 0, [], 0
+            print(f"  🧭 [explore] frontier exploration with contact memory, budget {self.EXP_S:.0f} s")
+        if now - self._exp_log >= 5.0:
+            self._exp_log = now
+            print(f"  🧭 [explore] t={now - self._exp_t0:.0f} s known={self._exp_known():.1f} m2 goals={self._exp_n}")
+        if now - self._exp_t0 > self.EXP_S:
+            return self._exp_finish('time budget used')
+        if now - self._exp_t < 2.0 or self.occupancy_grid is None:
+            self._send_position(self.px4_pos[0], self.px4_pos[1], -self.hold_alt)
+            return True
+        self._exp_t = now
+        fr = FrontierExtractor.extract(self.occupancy_grid, self.gz_pos[0], self.gz_pos[1], unreachable=self._exp_bad)
+        segs = _ahppa.memory_segments() if _ahppa is not None else []
+        def near_wall(fx, fy):
+            for x0, y0, x1, y1 in segs:
+                dx, dy = x1 - x0, y1 - y0
+                L2 = dx * dx + dy * dy
+                t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((fx - x0) * dx + (fy - y0) * dy) / L2))
+                if math.hypot(fx - x0 - t * dx, fy - y0 - t * dy) < self.EXP_WALL:
+                    return True
+            return False
+        fr = [f for f in fr if not near_wall(f[0], f[1])]
+        if not fr:
+            self._exp_empty += 1
+            if self._exp_empty >= 5:
+                return self._exp_finish('no frontiers left')
+            self._send_position(self.px4_pos[0], self.px4_pos[1], -self.hold_alt)
+            return True
+        self._exp_empty = 0
+        from types import SimpleNamespace as NS
+        for fx, fy, score, size in fr[:5]:
+            self._exp_bad.append((fx, fy))
+            print(f"  🧭 [explore] frontier ({fx:.2f}, {fy:.2f}), {size} cells")
+            self.goal_cb(NS(pose=NS(position=NS(x=float(fx), y=float(fy), z=float(self.hold_alt)))))
+            if self.state == 'NAVIGATING':
+                self._exp_n += 1
+                self._exp_gt, self._exp_goal = self._now(), (float(fx), float(fy))   # AHPPA-S18b
+                return True
+        self._send_position(self.px4_pos[0], self.px4_pos[1], -self.hold_alt)
+        return True
+
+    def _exp_finish(self, why):
+        self._exp_done = True
+        print(f"  ✅ FRONTIER EXPLORATION COMPLETE ({why}): {self._exp_n} frontier goals, "
+              f"known {self._exp_known():.1f} m2 after {self._now() - self._exp_t0:.0f} s")
+        return False
+
+
+    # AHPPA-S21: forgetting by re-probing (see stage21_code/patch_reprobe.py)
+    RP = os.environ.get('AHPPA_REPROBE', '0') == '1'
+    RP_AGE = float(os.environ.get('AHPPA_REPROBE_AGE', '20'))
+
+    def _rp_plan(self):
+        planner = MultiLayerPlanner(self.occupancy_grid, self.octomap_3d,
+                                    safety_margin=self.SAFETY_MARGIN, unknown_penalty=50.0)
+        self._rp_planner = planner                                               # AHPPA-S21e
+        return self._plan_layers(planner, self.gz_pos[0], self.gz_pos[1], layer_for_z(self.gz_pos[2]),
+                                 self.goal_xy[0], self.goal_xy[1], self.goal_layer)
+
+    @staticmethod
+    def _rp_len(pts):
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
+
+    def _rp_line(self):
+        a = self._rp
+        if a is None or self.gz_pos is None or not a.get('near'):
+            return False
+        z = float(self.hold_alt) if getattr(self, 'hold_alt', None) is not None else float(self.gz_pos[2])
+        self.waypoints = densify_path([(float(self.gz_pos[0]), float(self.gz_pos[1]), z), (a['tx'], a['ty'], z)])
+        self.wp_idx = 0
+        return True
+
+    def _rp_end(self, msg):
+        print(msg)
+        self.goal_xy = self._rp['goal']
+        self._rp = None
+        self._replan()
+        return True
+
+    def _rp_step(self):
+        if not self.RP or _ahppa is None or self.gz_pos is None or self.goal_xy is None:
+            return False
+        now = self._now()
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        if not hasattr(self, '_rp'):
+            self._rp, self._rp_t, self._rp_cool = None, -1e9, {}
+        a = self._rp
+        if a is not None:
+            mem = _ahppa.MEMORY
+            if len(mem) > a['n0']:
+                return self._rp_end(f"  🔁 [reprobe] contact at the wall: kept")
+            if a.get('near'):
+                if (x - a['cx']) * a['ux'] + (y - a['cy']) * a['uy'] > 0.4:
+                    ids = a['ids']
+                    mem[:] = [m for m in mem if id(m) not in ids]
+                    return self._rp_end(f"  🔁 [reprobe] flew through the remembered wall at ({a['cx']:.2f}, {a['cy']:.2f}): "
+                                        f"forgotten ({len(ids)} contacts dropped)")
+                hist = a.setdefault('hist', [])
+                hist.append((now, x, y))
+                while hist and now - hist[0][0] > 1.5:
+                    hist.pop(0)
+                if (now - a['t0'] > 2.0 and now - hist[0][0] > 1.2 and math.hypot(x - hist[0][1], y - hist[0][2]) < 0.12
+                        and _ahppa._seg_dist(x, y, a['seg']) < 0.8):
+                    _ahppa.report_stuck(x, y, a['ux'], a['uy'], source='probe')
+                    return self._rp_end(f"  🔁 [reprobe] stopped against the wall: kept")
+            elif math.hypot(x - a['ax'], y - a['ay']) < 0.4:
+                a['near'], a['t0'] = True, now
+                print(f"  🔁 [reprobe] at the approach point: flying straight through the remembered wall")
+                self._replan()
+                return True
+            if now - a['t0'] > (30.0 if a.get('near') else 60.0):
+                return self._rp_end(f"  🔁 [reprobe] timed out: wall kept")
+            return False
+        if now - self._rp_t < 5.0 or not _ahppa.MEMORY or not self.waypoints:
+            return False
+        def _why(key, r):                                                     # AHPPA-S21d
+            if getattr(self, '_rp_why', {}).get(key) != r:
+                self.__dict__.setdefault('_rp_why', {})[key] = r
+                print(f'  🔁 [reprobe] skip wall of {len(key)} contacts: {r}')
+        self._rp_t = now
+        mem = list(_ahppa.MEMORY)
+        base = self._rp_len([(x, y)] + [(w[0], w[1]) for w in self.waypoints[self.wp_idx:]])
+        try:                                                                    # AHPPA-S21e
+            _fp = self._rp_plan()
+            _fk = getattr(getattr(self, '_rp_planner', None), 'last_memory', None)
+        except Exception:
+            _fp, _fk = None, None
+        sealed = (not _fp) or (_fk is not None and _fk != _ahppa.ladder()[0])
+        for c in _ahppa._clusters(mem):
+            key = tuple(sorted(id(mem[j]) for j in c))
+            _ck = (round(sum(mem[j]['cx'] for j in c) / len(c)), round(sum(mem[j]['cy'] for j in c) / len(c)))
+            if (now - min(mem[j]['t'] for j in c) < self.RP_AGE or now - max(mem[j]['t'] for j in c) < 10.0
+                    or now - self._rp_cool.get(_ck, -1e9) < 60.0):
+                _why(key, 'too new or probed in the last 60 s')
+                continue
+            grp = [mem[j] for j in c]
+            _ahppa.MEMORY[:] = [m for j, m in enumerate(mem) if j not in c]
+            try:
+                path = self._rp_plan()
+            except Exception as e:
+                path = None
+                _why(key, f'plan error {type(e).__name__}: {e}')
+            finally:
+                _ahppa.MEMORY[:] = mem
+            if not path:
+                _why(key, 'no path without it')
+                continue
+            pts = [(x, y)] + [(w[0], w[1]) for w in path]
+            L = self._rp_len(pts)
+            if not sealed and not (L < 0.7 * base and base - L > 3.0):          # AHPPA-S21e
+                _why(key, f'not worth it: {L:.1f} m without it against {base:.1f} m')
+                continue
+            x0, y0, x1, y1 = _ahppa.memory_segments(grp, 'bar')[0]
+            Ls = math.hypot(x1 - x0, y1 - y0)
+            if Ls < 1e-6:
+                continue
+            d = ((x1 - x0) / Ls, (y1 - y0) / Ls)
+            hit = self._dv_cross(pts, dict(c=((x0 + x1) / 2, (y0 + y1) / 2), d=d, L=Ls))
+            if hit is None:
+                _why(key, 'the shorter route does not cross it')
+                continue
+            ix, iy, ux, uy = hit
+            self._rp_cool[_ck] = now                                       # AHPPA-S21f
+            self._rp = dict(ids={id(m) for m in grp}, n0=len(mem), goal=self.goal_xy, t0=now, near=False,
+                            cx=ix, cy=iy, ux=ux, uy=uy, ax=ix - ux * 1.2, ay=iy - uy * 1.2,
+                            tx=ix + ux * 0.6, ty=iy + uy * 0.6, seg=(x0, y0, x1, y1))
+            print(f"  🔁 [reprobe] the wall at ({ix:.2f}, {iy:.2f}) is {now - max(m['t'] for m in grp):.0f} s old and "
+                  f"costs {base - L:.1f} m ({base:.1f} against {L:.1f})"
+                  f"{'; full memory seals every route' if sealed else ''}: flying in to check it")   # AHPPA-S21e
+            self.goal_xy = (self._rp['ax'], self._rp['ay'])
+            self._replan()
+            return True
+        return False
+
+    def _dv_init(self):
+        self._dv_panes, self._dv_state, self._dv_t, self._dv_active = [], {}, -1e9, None
+        if not self.DV or _ahppa is None:
+            return
+        try:
+            from s2_dataset import world_shapes
+            w = os.environ.get('WORLD', 'glass_test')
+            path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'worlds', w + '.sdf')
+            for kind, dims, pz, hidden in world_shapes(path):
+                if not hidden or kind != 'box':
+                    continue
+                sx, sy, sz = dims
+                if sx > 13 and sy > 9:
+                    continue
+                x, y, z, yaw = pz[0], pz[1], pz[2], pz[5]
+                if sx <= sy:
+                    n, L = (math.cos(yaw), math.sin(yaw)), sy
+                else:
+                    n, L = (-math.sin(yaw), math.cos(yaw)), sx
+                self._dv_panes.append(dict(c=(x, y), n=n, d=(-n[1], n[0]), L=L, z0=z - sz / 2, z1=z + sz / 2))
+            self._dv_rng = np.random.default_rng(int(os.environ.get('AHPPA_SEED', '0')) + 151)
+            _rr = np.random.default_rng(int(os.environ.get('AHPPA_SEED', '0')) + 152)   # AHPPA-S16
+            _rec = float(os.environ.get('AHPPA_DV_RECALL', '1.0'))
+            self._dv_blind = {k for k in range(len(self._dv_panes)) if _rr.random() >= _rec}
+            print(f"  👁 [DV] recall {_rec:.2f}: detector blind to panes {sorted(self._dv_blind)}")
+            _ahppa.DV_ON_CONFIRM = self._dv_confirm
+            print(f"  👁 [DV] detect-then-verify baseline: {len(self._dv_panes)} panes a glass detector can propose")
+        except Exception as e:
+            print(f"  👁 [DV] init failed: {e}")
+            self._dv_panes = []
+
+    @staticmethod
+    def _dv_cross(pts, g):
+        """First crossing of the polyline pts with pane g: (x, y, ux, uy) or None."""
+        hl = g['L'] / 2
+        ax, ay = g['c'][0] - g['d'][0] * hl, g['c'][1] - g['d'][1] * hl
+        bx, by = g['c'][0] + g['d'][0] * hl, g['c'][1] + g['d'][1] * hl
+        for (px, py), (qx, qy) in zip(pts[:-1], pts[1:]):
+            rx, ry, sx, sy = qx - px, qy - py, bx - ax, by - ay
+            den = rx * sy - ry * sx
+            if abs(den) < 1e-9:
+                continue
+            t = ((ax - px) * sy - (ay - py) * sx) / den
+            u = ((ax - px) * ry - (ay - py) * rx) / den
+            if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+                L = math.hypot(rx, ry)
+                return px + rx * t, py + ry * t, rx / L, ry / L
+        return None
+
+    def _dv_line(self):
+        """While verifying: fly straight at the proposed pane (a deliberate approach, as in Chen et
+        al.), not around it: the planner would avoid the parts of the pane the depth camera saw."""
+        a = self._dv_active
+        if a is None or self.gz_pos is None or not a.get('near'):
+            return False
+        z = float(self.hold_alt) if getattr(self, 'hold_alt', None) is not None else float(self.gz_pos[2])
+        self.waypoints = densify_path([(float(self.gz_pos[0]), float(self.gz_pos[1]), z), (a['tx'], a['ty'], z)])
+        self.wp_idx = 0
+        return True
+
+    def _dv_confirm(self):
+        a = self._dv_active
+        if a is None:
+            return
+        self._dv_state[a['k']] = 'verified'
+        self.goal_xy = a['goal']
+        self._dv_active = None
+
+    def _dv_step(self):
+        if not self._dv_panes or self.gz_pos is None:
+            return
+        now = self._now()
+        x, y, z = float(self.gz_pos[0]), float(self.gz_pos[1]), float(self.gz_pos[2])
+        a = self._dv_active
+        if a is not None and not a.get('near') and math.hypot(x - a['ax'], y - a['ay']) < 0.4:
+            a['near'], a['t0'] = True, now                  # at the approach point: now straight in
+            print(f"  👆 [DV] at the approach point: flying straight at pane {a['k']}")
+            self._replan()
+            return True
+        if a is not None and ((now - a['t0'] > (30.0 if a.get('near') else 60.0))
+                              or math.hypot(x - a['tx'], y - a['ty']) < 0.35):
+            print(f"  ⚠️ [DV] no contact at proposed pane {a['k']}: rejected")   # checked every tick:
+            self._dv_state[a['k']] = 'rejected'                                 # before _at_goal (0.25 m)
+            _ahppa.DV_TARGET = None
+            self._dv_active = None
+            self.goal_xy = a['goal']
+            self._replan()
+            return True
+        if a is not None:
+            hist = a.setdefault('hist', [])
+            hist.append((now, x, y))
+            while hist and now - hist[0][0] > 1.5:
+                hist.pop(0)
+            seg = _ahppa.DV_TARGET['seg'] if _ahppa.DV_TARGET else None
+            if (seg is not None and a.get('near') and now - a['t0'] > 2.0 and hist and now - hist[0][0] > 1.2
+                    and math.hypot(x - hist[0][1], y - hist[0][2]) < 0.12 and _ahppa._seg_dist(x, y, seg) < 0.8):
+                _ahppa.VERIFIED.append(seg)                 # stopped against the proposed pane: confirmed
+                print(f"  ✅ [DV] the touch confirms pane {a['k']} (stopped {_ahppa._seg_dist(x, y, seg):.2f} m from it): "
+                      f"mapped as a full wall ({len(_ahppa.VERIFIED)} verified)")
+                _ahppa.DV_TARGET = None
+                self._dv_confirm()
+                self._replan()
+                return True
+        if now - self._dv_t < 0.2:
+            return
+        self._dv_t = now
+        fx, fy = math.sin(self.current_yaw), math.cos(self.current_yaw)      # NED yaw -> ENU heading
+        for k, g in enumerate(self._dv_panes):                                # detector
+            if k in self._dv_state or k in getattr(self, '_dv_blind', ()) or not (g['z0'] <= z <= g['z1']):   # AHPPA-S16
+                continue
+            t = max(-g['L'] / 2, min(g['L'] / 2, (x - g['c'][0]) * g['d'][0] + (y - g['c'][1]) * g['d'][1]))
+            vx, vy = g['c'][0] + g['d'][0] * t - x, g['c'][1] + g['d'][1] * t - y
+            r = math.hypot(vx, vy)
+            if r > self.DV_RANGE or r < 1e-3:
+                continue
+            if (vx * fx + vy * fy) / r < math.cos(self.DV_FOV / 2):
+                continue
+            if abs(vx * g['n'][0] + vy * g['n'][1]) / r < math.cos(self.DV_INC):
+                continue
+            if self._dv_rng.random() < self.DV_P:
+                self._dv_state[k] = 'proposed'
+                print(f"  👁 [DV] detector proposes pane {k} ({r:.1f} m away) at ({x:.2f}, {y:.2f})")
+        if self._dv_active is not None:                                       # verifying
+            return
+        if not self.waypoints or self.goal_xy is None:
+            return
+        pts = [(x, y)] + [(w[0], w[1]) for w in self.waypoints[self.wp_idx:]]
+        for k, st in list(self._dv_state.items()):
+            if st != 'proposed':
+                continue
+            g = self._dv_panes[k]
+            hit = self._dv_cross(pts, g)
+            if hit is None:
+                continue
+            ix, iy, ux, uy = hit
+            hl = g['L'] / 2
+            e = self._dv_rng.normal(0.0, 0.1, 4)
+            seg = (g['c'][0] - g['d'][0] * hl + e[0], g['c'][1] - g['d'][1] * hl + e[1],
+                   g['c'][0] + g['d'][0] * hl + e[2], g['c'][1] + g['d'][1] * hl + e[3])
+            self._dv_active = dict(k=k, t0=now, tx=ix + ux * 0.6, ty=iy + uy * 0.6, goal=self.goal_xy,
+                                   ax=ix - ux * 1.2, ay=iy - uy * 1.2, near=False)
+            _ahppa.DV_TARGET = dict(k=k, seg=seg)
+            self._dv_state[k] = 'verifying'
+            print(f"  👆 [DV] the path crosses proposed pane {k} at ({ix:.2f}, {iy:.2f}): flying in to verify by touch")
+            self.goal_xy = (self._dv_active['ax'], self._dv_active['ay'])   # plan to 1.2 m short of it
+            self._replan()
+            return True
+
     def _stuck_heading(self):
         """Direction the follower is trying to go: toward the first waypoint
         at least 0.3 m ahead (the pure-pursuit target). None at the end."""
@@ -1573,6 +2438,87 @@ class AutonomousNavigator(Node):
             if math.hypot(dx, dy) >= 0.3:
                 return dx, dy
         return None
+
+    S2_REFRACT_S = 2.0       # Stage 2: at most one learned alarm per 2 s (as scored offline)
+
+    def _s2_heading(self, h):
+        """Stage 2 localisation: the direction INTO the touched surface, from the learned
+        surface normal; falls back to h (the heading) when the model has too little history."""
+        n = math.hypot(*h)
+        nv = self._s2.surface_normal() if self._s2 is not None else None
+        if nv is None:
+            return (h[0] / n, h[1] / n)
+        print(f"  📐 [s2] surface normal ({nv[0]:+.2f}, {nv[1]:+.2f}); heading was "
+              f"({h[0] / n:+.2f}, {h[1] / n:+.2f}) — barrier laid along the surface")
+        return (-float(nv[0]), -float(nv[1]))
+
+    def _learned_contact(self):
+        """Stage 2: the learned detector replaces both the tilt rule and the stuck rule.
+        A bump (tilted) gets the v3 hold / back-off / replan; a press (level, the caged case)
+        writes the barrier and replans at once, as the stuck rule does."""
+        if self._s2 is None or not getattr(_ahppa, 'V3', False) or not self.waypoints:
+            return False
+        now = self._now()
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        self._s2_hist.append((now, float(self.tilt_deg), x, y, z))
+        while self._s2_hist and now - self._s2_hist[0][0] > 1.5:
+            self._s2_hist.pop(0)
+        if z < self.STUCK_MIN_Z or now - self._s2_last < self.S2_REFRACT_S:
+            return False
+        g = self.waypoints[-1]
+        if math.hypot(g[0] - x, g[1] - y) < 0.5:
+            return False
+        p = self._s2.probability()
+        if p < self._s2.thr:
+            return False
+        h = self._stuck_heading()
+        if h is None:
+            return False
+        if self.tilt_deg >= self.CALM_TILT_DEG and self._departing(x, y, h[0], h[1]):   # AHPPA-S10
+            self._s2_last = now
+            return False
+        self._s2_last = now
+        hx, hy = self._s2_heading(h) if S2_LOCALISE else (h[0] / math.hypot(*h), h[1] / math.hypot(*h))
+        print(f"  🤖 [s2] learned CONTACT p={p:.2f}, tilt {self.tilt_deg:.1f}° at ({x:.2f}, {y:.2f}) "
+              f"into ({hx:+.2f}, {hy:+.2f}) — something the map does not hold")
+        if self.tilt_deg >= self.CALM_TILT_DEG:
+            pre = next((s for s in reversed(self._s2_hist) if now - s[0] >= 0.3), self._s2_hist[0])
+            self._recover = dict(phase='bounce', t0=now, until=now + self.BOUNCE_S, pre=pre,
+                                 heading=(hx, hy), start=(x, y), target=(x, y, pre[4]), s2=True)
+            self._recovering()
+            return True
+        self._report_unmapped((hx, hy), 'learned')
+        self._replan()
+        return True
+
+    def _mapped_ahead(self, h):
+        """Nearest mapped voxel (flight height +-0.4 m) within the guard cone
+        ahead of the drone along heading h, or None."""
+        pts = getattr(self.octomap_3d, 'voxel_centers', None)
+        if pts is None or len(pts) == 0:
+            return None
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        n = math.hypot(*h)
+        if n < 1e-6:
+            return None
+        hx, hy = h[0] / n, h[1] / n
+        R = self.BODY_R + self.STUCK_GUARD_M
+        q = pts[(np.abs(pts[:, 2] - z) <= 0.4) & (np.abs(pts[:, 0] - x) <= R) & (np.abs(pts[:, 1] - y) <= R)]
+        if not len(q):
+            return None
+        dx, dy = q[:, 0] - x, q[:, 1] - y
+        d = np.hypot(dx, dy)
+        cosmin = math.cos(math.radians(self.STUCK_GUARD_DEG))
+        ok = (d <= R) & ((dx * hx + dy * hy) >= cosmin * np.maximum(d, 1e-6))
+        return float(d[ok].min()) if ok.any() else None
+
+    def _report_unmapped(self, h, source):
+        """report_stuck unless a mapped obstacle ahead explains the stop."""
+        d = self._mapped_ahead(h)
+        if d is not None:
+            print(f"  🛡️ [v3] stop explained by a MAPPED obstacle {d:.2f} m ahead — no barrier ({source})")
+            return False
+        return _ahppa.report_stuck(self.gz_pos[0], self.gz_pos[1], *h, source=source)
 
     def _fast_stuck(self):
         """AHPPA v3: True (once, then the history restarts) when the drone has
@@ -1611,7 +2557,12 @@ class AutonomousNavigator(Node):
         print(f"  🧱 [v3] commanded toward a waypoint {math.hypot(*h):.2f} m ahead but moved "
               f"{moved:.2f} m in {b[0] - a[0]:.1f} s — stuck on something the map does not hold")
         self._stuck_hist = []
-        return _ahppa.report_stuck(self.gz_pos[0], self.gz_pos[1], *h, source='fast')
+        if self.ABLATION == 'react':
+            return True                                      # replan, but remember nothing
+        if S2_LOCALISE:
+            h = self._s2_heading(h)
+        self._report_unmapped(h, 'fast')
+        return True                                          # replan either way
 
     def _navigate_step(self):
         """Follow path waypoints to the goal with velocity + altitude clamping."""
@@ -1628,11 +2579,31 @@ class AutonomousNavigator(Node):
         self.wp_idx = best_idx
 
         # Check if we reached the final destination
+        if (getattr(self, '_repo_goal', None) is not None and self._at_goal()     # AHPPA-S9
+                and math.hypot(self._home_xy[0] - self.gz_pos[0], self._home_xy[1] - self.gz_pos[1])
+                <= self.WP_REACH_DIST + 0.1):
+            self.goal_xy, self._repo_goal = self._repo_goal, None
+            print('  ↩️  [reposition] back at the start - planning to the goal with hull-level memory')
+            self._replan()
+            return
+        if self._at_goal() and self.goal_xy is not None:  # AHPPA-S7C: the requested goal, not the path end
+            dg = math.hypot(self.goal_xy[0] - self.gz_pos[0], self.goal_xy[1] - self.gz_pos[1])
+            if dg > self.WP_REACH_DIST + 0.1:
+                now = self._now()
+                if now - getattr(self, '_edge_t', -1e9) > 2.0:
+                    self._edge_t = now
+                    self._edge_n = getattr(self, '_edge_n', 0) + 1
+                    print(f'  🗺️  [goal] path ended {dg:.2f} m short of the goal (goal beyond the map so far) '
+                          f'- replanning (#{self._edge_n})')
+                    self._replan()
+                return
         if self._at_goal():
             final_wp = self.waypoints[-1]
             if len(final_wp) == 3:
                 self.hold_alt = float(final_wp[2])
             print(f"  🎉 DESTINATION REACHED at z={self.gz_pos[2]:.2f} m! Set a new goal in RViz.")
+            if self._safe is not None:
+                print(f'  🛡️  [safety] ticks cut per rule: {self._safe.counts}')
             self.waypoints = []
             self.goal_xy = None
             self.goal_layer = None
@@ -1648,9 +2619,18 @@ class AutonomousNavigator(Node):
                 print("  ⚠️  Obstacle detected on path! Replanning...")
                 self._replan()
                 return
+            # AHPPA-S8: a new ultrasonic obstacle near the rest of the path
+            if self._sonar is not None and self._sonar.version != self._sonar_v:
+                self._sonar_v = self._sonar.version
+                ahead = [w[:2] for w in self.waypoints[self.wp_idx:self.wp_idx + 40]]
+                if ahead and self._sonar.near_path(ahead, self.SAFETY_MARGIN):
+                    self._s8_replans += 1
+                    print(f'  🔊 [sonar] obstacle on the path that the camera map does not hold - replanning (#{self._s8_replans})')
+                    self._replan()
+                    return
 
         # 2. Pure pursuit lookahead for smooth steering
-        LOOKAHEAD_DIST = 0.3  # Short lookahead prevents corner-cutting (was 0.6)
+        LOOKAHEAD_DIST = S3_LOOKAHEAD  # AHPPA-S3 (default 0.3; short lookahead prevents corner-cutting)
         target_wp = self.waypoints[self.wp_idx]
         for i in range(self.wp_idx, len(self.waypoints)):
             wp = self.waypoints[i]
@@ -1676,6 +2656,20 @@ class AutonomousNavigator(Node):
             scale = self.MAX_NAV_DELTA / dist
             dx_enu *= scale
             dy_enu *= scale
+
+        if self._safe is not None:  # AHPPA-S4: cap the setpoint lead
+            dx_enu, dy_enu = self._safety_filter(dx_enu, dy_enu)
+        if S8_SLOW and self._sonar_r is not None:  # AHPPA-S8: suspected glass ahead -> approach slowly
+            vox = getattr(self.octomap_3d, 'voxel_centers', None)
+            cap = _slowdown_cap((float(self.gz_pos[0]), float(self.gz_pos[1])), self.yaw_enu, self._sonar_r,
+                                (dx_enu, dy_enu), vox, z=float(self.gz_pos[2]))
+            n = math.hypot(dx_enu, dy_enu)
+            if cap is not None and n > cap:
+                dx_enu, dy_enu = dx_enu * cap / n, dy_enu * cap / n
+                self._s8_slow_ticks += 1
+                if self._now() - self._s8_tprint > 3.0:
+                    self._s8_tprint = self._now()
+                    print(f'  🔊 [sonar] suspected glass ahead (echo the camera does not see): lead capped to {cap:.2f} m')
 
         # Altitude smoothing: interpolate toward target altitude
         alt_diff = wz - self.current_alt
@@ -1771,9 +2765,34 @@ class AutonomousNavigator(Node):
         return False
 
     def _replan(self):
+        if getattr(self, '_dv_active', None) is not None and self._dv_line():   # AHPPA-S15
+            return
+        if getattr(self, '_rp', None) is not None and self._rp_line():          # AHPPA-S21
+            return
         """Replan from current position to stored goal (3D-aware)."""
+        if _ahppa is not None and getattr(_ahppa, 'SNAP', 0) > 0 and self.occupancy_grid is not None:   # AHPPA-S23
+            try:
+                _i = self.occupancy_grid.info
+                _f = _ahppa.set_frame_from_grid(np.array(self.occupancy_grid.data).reshape((_i.height, _i.width)) > 50)
+                if _f is not None and getattr(self, '_snap_said', None) != round(math.degrees(_f)):
+                    self._snap_said = round(math.degrees(_f))
+                    print(f"  📐 [S23] map wall frame {math.degrees(_f):.0f} deg (mod 90)")
+            except Exception as e:
+                print(f"  📐 [S23] frame estimate failed: {e}")
         if self.goal_xy is None or self.occupancy_grid is None:
             return
+        # AHPPA-S9 reposition (Theorem 3): a new contact sends the drone back to the start first
+        if (_ahppa is not None and getattr(_ahppa, 'REPOSITION', False)
+                and getattr(self, '_home_xy', None) is not None):
+            mem = len(getattr(_ahppa, 'MEMORY', []) or [])
+            if mem > self._repo_mem:
+                self._repo_mem = mem
+                if self._repo_goal is None:
+                    self._repo_n += 1
+                    self._repo_goal = self.goal_xy
+                    self.goal_xy = self._home_xy
+                    print(f'  ↩️  [reposition] contact #{self._repo_n}: returning to the start '
+                          f'({self._home_xy[0]:.2f}, {self._home_xy[1]:.2f}) before replanning')
 
         # Hover while replanning. Keep the current yaw: the default yaw=0 made
         # PX4 turn the drone toward north for the whole planning time
@@ -1810,8 +2829,35 @@ class AutonomousNavigator(Node):
             self.wp_idx = 0
             self._publish_rviz_path(path)
             print(f"  ✅ Replanned — {len(path)} waypoints. Resuming!")
+            if getattr(self, '_retry', None):
+                print(f"  ✅ path found after {self._retry['n']} retries")
+            self._retry = None
         else:
+            self._diagnose_no_path()
+            if (os.environ.get('AHPPA_NOPATH_FRESH', '0') == '1'           # AHPPA-S13
+                    and not getattr(self, '_retry', None) and not getattr(self, '_s13_fresh', False)):
+                n = self.octomap_3d.drop_memory()
+                print(f"  🧹 [S13] no path: dropped {n} memory-only voxels, replanning on the current map")
+                self._s13_fresh = True
+                try:
+                    self._replan()
+                finally:
+                    self._s13_fresh = False
+                return
+            now = self._now()
+            r = getattr(self, '_retry', None) or dict(first=now, n=0)
+            if self.goal_xy is not None and now - r['first'] < self.RETRY_WINDOW_S:
+                r['n'] += 1
+                r['until'] = now + self.RETRY_EVERY_S
+                self._retry = r
+                self.waypoints = []
+                print(f"  ⏳ No path yet — hovering, retry #{r['n']} in {self.RETRY_EVERY_S:.0f} s "
+                      f"(gives up after {self.RETRY_WINDOW_S:.0f} s)")
+                self._set_state('RETRY_WAIT')
+                return
+            self._retry = None
             print("  ❌ Replan failed — hovering. Try a new goal.")
+            print("  🛑 GOAL ABANDONED after retries")
             self.waypoints = []
             self.goal_xy = None
             self.goal_layer = None
@@ -1874,7 +2920,18 @@ class AutonomousNavigator(Node):
         msg = TrajectorySetpoint()
         msg.position = [float(x), float(y), float(z)]
         msg.yaw = float(yaw)
+        self._last_sp_ned = (float(x), float(y))
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        if S3_DELAY_S > 0:  # AHPPA-S3: control delay - setpoints reach PX4 late
+            now = self.get_clock().now().nanoseconds / 1e9
+            q = getattr(self, '_s3_q', None)
+            if q is None:
+                import collections
+                q = self._s3_q = collections.deque()
+            q.append((now + S3_DELAY_S, msg))
+            while q and q[0][0] <= now:
+                self.setpoint_pub.publish(q.popleft()[1])
+            return
         self.setpoint_pub.publish(msg)
 
     def _send_command(self, cmd_id, param1=0.0, param2=0.0):
@@ -1981,7 +3038,7 @@ class AutonomousNavigator(Node):
             cm.pose.position = pt(x, y, z + 1.4)
             cm.text = (f"stock A*: {plen(sp):.1f} m, {len(sp)} waypoints   |   "
                        f"AHPPA: {plen(ap):.1f} m, {len(ap)} waypoints")
-        v = ('v2 (no contact memory)' if not getattr(_ahppa, 'V3', False)
+        v = _os.environ.get('AHPPA_DEMO_LABEL') or ('v2 (no contact memory)' if not getattr(_ahppa, 'V3', False)
              else 'v3.1 (fusion)' if getattr(_ahppa, 'FUSE', False) else 'v3')
         st = mk('status', 0, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0, 1.0), (0, 0, 0.35))
         st.pose.position = pt(x, y, z + 0.8)

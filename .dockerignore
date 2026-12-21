@@ -1,0 +1,8 @@
+*
+!core
+!planners
+!ros2
+!docker
+**/__pycache__
+**/*.bak*
+**/._*

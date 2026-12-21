@@ -4,10 +4,11 @@
 #   1. brings the stack up with GUIs, takes off, maps the start for 10 s
 #   2. prints DEMO_READY and waits for ~/demo_go (arrange windows, start recording)
 #   3. flies the goals, prints DEMO_DONE, lands
+. "${AHPPA_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/ahppa_env.sh"   # paths: AHPPA_HOME, PX4_DIR, AHPPA_LOGS, ...
 set -u
 SCENE=${1:-glass}
-REPO=$HOME/Indoor-Drone-Navigation
-SRC="source /opt/ros/humble/setup.bash && source $HOME/px4_ros_ws/install/setup.bash"
+REPO=$AHPPA_HOME
+SRC="$SRC_PX4"
 XA=$(ls /run/user/1000/.mutter-Xwaylandauth.* | head -1)
 GUI="export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XAUTHORITY=$XA QT_QPA_PLATFORM=xcb"
 if [ "$SCENE" = glass ]; then
@@ -20,11 +21,11 @@ else
   SHOW=
 fi
 rm -f ~/demo_go
-LOGDIR=$(GUI="$GUI" bash $HOME/demo_up.sh | tail -1)
+LOGDIR=$(GUI="$GUI" bash $AHPPA_FLIGHT/demo_up.sh | tail -1)
 echo "demo $SCENE ($WORLD) | AHPPA_V3=1 AHPPA_VIZ=1 | goals $GOALS" > "$LOGDIR/label.txt"
 echo "log: $LOGDIR"
 timeout 600 bash -c "until grep -q 'home set' $LOGDIR/px4.log 2>/dev/null; do sleep 2; done" || { echo "PX4 not ready (no home)"; exit 1; }
-bash $HOME/flight_up2.sh
+bash $AHPPA_FLIGHT/flight_up2.sh
 tmux send-keys -t flight:px4 "param set COM_LOW_BAT_ACT 0" Enter
 timeout 300 bash -c "until grep -q 'Ready for takeoff' $LOGDIR/px4.log 2>/dev/null; do sleep 2; done" || { echo "PX4 not ready for takeoff"; exit 1; }
 sleep 12
@@ -47,7 +48,7 @@ echo DEMO_READY
 until [ -f ~/demo_go ]; do sleep 1; done
 for g in $GOALS; do
   IFS=, read GX GY GZ <<< "$g"
-  $HOME/fly2.sh "$GX" "$GY" "$GZ" 1000
+  $AHPPA_FLIGHT/fly2.sh "$GX" "$GY" "$GZ" 1000
   grep -q 'CRASH:' $LOGDIR/nav.log && break
   sleep 3
 done

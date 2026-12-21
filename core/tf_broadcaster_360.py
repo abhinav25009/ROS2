@@ -15,6 +15,10 @@ depth clouds in the sensor's own frame, so these must match exactly.
   python3 tf_broadcaster_360.py --ros-args -p use_sim_time:=true
 """
 import math
+import os, sys  # AHPPA-S3
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from realism import PoseDrift
+_DRIFT = PoseDrift()
 import rclpy
 from rclpy.node import Node
 from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
@@ -52,9 +56,11 @@ class Tf360(Node):
 
         self.declare_parameter('world', 'house_2floor')
         world = str(self.get_parameter('world').value)
-        self.create_subscription(TFMessage,
-                                 f'/world/{world}/dynamic_pose/info',
-                                 self.on_pose, 10)
+        # AHPPA-S6: pose source (Gazebo ground truth by default, /ahppa/pose on hardware)
+        self.declare_parameter('pose_topic', '')
+        pose_topic = str(self.get_parameter('pose_topic').value) or f'/world/{world}/dynamic_pose/info'
+        self.create_subscription(TFMessage, pose_topic, self.on_pose, 10)
+        print(f'  TF pose source: {pose_topic}')
         self.create_timer(0.05, self.publish_dynamic)   # 20 Hz
 
         self.publish_static()
@@ -103,6 +109,12 @@ class Tf360(Node):
         t.header.stamp = self.get_clock().now().to_msg()
         t.header.frame_id, t.child_frame_id = 'map', 'base_link'
         t.transform = self.pose
+        if _DRIFT.on:  # AHPPA-S3: the map is built from the same drifting estimate the navigator uses
+            from geometry_msgs.msg import Transform, Vector3
+            dx, dy = _DRIFT.offset(self.get_clock().now().nanoseconds / 1e9)
+            p = self.pose
+            t.transform = Transform(translation=Vector3(x=p.translation.x + dx, y=p.translation.y + dy,
+                                                        z=p.translation.z), rotation=p.rotation)
         self.dyn.sendTransform(t)
 
 

@@ -1,0 +1,41 @@
+# AHPPA full simulation in one image: ROS 2 Humble + Gazebo Harmonic + PX4 SITL + the AHPPA stack.
+# Runs headless (Gazebo renders the depth cameras with Mesa llvmpipe through EGL; no GPU needed).
+#
+#   docker build -f docker/Dockerfile.sim -t ahppa_sim .          (from the repository root; ~10 GB, 30-60 min)
+#   docker run --rm -it -v $PWD/flight_logs:/root/flight_logs ahppa_sim ./ahppa fly v31
+#   docker run --rm -it -v $PWD/flight_logs:/root/flight_logs ahppa_sim ./ahppa tower3 dv --people
+#   docker run --rm -it ahppa_sim ./ahppa test
+# Logs land in ./flight_logs on the host. amd64 and arm64 both build natively.
+FROM ros:humble-ros-base-jammy
+ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1 \
+    GZ_EGL=1 GZ_SOFT=1 PX4_DIR=/opt/PX4-Autopilot AHPPA_LOGS=/root/flight_logs
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl gnupg lsb-release git tmux build-essential cmake python3-pip python3-numpy python3-scipy \
+      python3-colcon-common-extensions libegl1 libgl1-mesa-dri mesa-utils \
+    && curl -sSL https://packages.osrfoundation.org/gazebo.gpg -o /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] http://packages.osrfoundation.org/gazebo/ubuntu-stable jammy main" \
+       > /etc/apt/sources.list.d/gazebo-stable.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      gz-harmonic ros-humble-ros-gzharmonic ros-humble-octomap-server ros-humble-octomap-msgs \
+      ros-humble-sensor-msgs-py ros-humble-tf2-ros ros-humble-nav-msgs ros-humble-visualization-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Micro XRCE-DDS Agent (PX4 <-> ROS 2)
+RUN git clone --depth 1 -b v2.4.3 https://github.com/eProsima/Micro-XRCE-DDS-Agent.git /tmp/agent \
+    && cmake -S /tmp/agent -B /tmp/agent/build && make -C /tmp/agent/build -j"$(nproc)" install \
+    && ldconfig && rm -rf /tmp/agent
+
+# PX4-Autopilot at the commit every reported result used
+ARG PX4_COMMIT=ff80586b5dc38b979303c82639ae5e6c4e69f008
+RUN git clone https://github.com/PX4/PX4-Autopilot.git $PX4_DIR \
+    && git -C $PX4_DIR checkout $PX4_COMMIT \
+    && git -C $PX4_DIR submodule update --init --recursive \
+    && bash $PX4_DIR/Tools/setup/ubuntu.sh --no-nuttx --no-sim-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# the AHPPA repository; setup installs the drone models into PX4 and builds PX4 SITL + px4_msgs
+COPY . /ahppa
+WORKDIR /ahppa
+RUN bash scripts/setup.sh
+CMD ["./ahppa", "help"]

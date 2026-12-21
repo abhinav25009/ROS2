@@ -17,6 +17,9 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 import tf2_ros
+import os, sys  # AHPPA-S3
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'planners', 'ahppa'))
 
 DEFAULT_INPUTS = ['/depth_front/points', '/depth_right/points',
                   '/depth_rear/points', '/depth_left/points',
@@ -91,6 +94,14 @@ class CloudMerger(Node):
                 PointCloud2, t, lambda m, tp=t: self.latest.__setitem__(tp, m), qos)
 
         self.pub = self.create_publisher(PointCloud2, out, 5)
+        # AHPPA-S3: realistic glass sensor (AHPPA_GLASS_SENSOR=1)
+        self.glass = None
+        if os.environ.get('AHPPA_GLASS_SENSOR', '0') not in ('0', '', 'false'):
+            from realism import GlassSensor
+            from s2_dataset import world_shapes
+            w = os.environ.get('WORLD', 'glass_test')
+            self.glass = GlassSensor(world_shapes(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'worlds', w + '.sdf')))
+            print(f'  [s3] glass sensor ON for {w}: {len(self.glass.panes)} panes, {len(self.glass.posts)} posts')
         self.create_timer(1.0 / rate, self.merge)
         self.n = 0
 
@@ -139,6 +150,17 @@ class CloudMerger(Node):
             keep = np.einsum('ij,ij->i', pts, pts) >= self.self_r ** 2
             self.self_dropped = int((~keep).sum())
             pts = pts[keep]
+        if self.glass is not None:  # AHPPA-S3
+            try:
+                tf = self.buf.lookup_transform('map', self.target, rclpy.time.Time()).transform
+                Rw = quat_to_mat(tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w)
+                tw = np.array([tf.translation.x, tf.translation.y, tf.translation.z], np.float32)
+                pts = self.glass.apply(pts, Rw, tw, now.nanoseconds / 1e9)
+                if self.self_r > 0:
+                    pts = pts[np.einsum('ij,ij->i', pts, pts) >= self.self_r ** 2]
+            except Exception as e:
+                if self.n % 25 == 0:
+                    print(f'  [s3] glass sensor skipped: {e}')
         raw = pts.shape[0]
 
         if self.voxel > 0 and raw:

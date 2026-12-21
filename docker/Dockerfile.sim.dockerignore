@@ -1,0 +1,12 @@
+# used by docker/Dockerfile.sim (BuildKit picks <Dockerfile>.dockerignore)
+.git
+.ws
+logs
+legacy
+BTP_Report
+Demo_Pic
+flight_logs
+**/__pycache__
+**/*.bak*
+**/._*
+**/*.mp4

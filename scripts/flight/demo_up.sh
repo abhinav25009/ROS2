@@ -1,15 +1,13 @@
 #!/bin/bash
 # GUI (demo) 360-rig flight stack in tmux session "flight"; every window logs to $LOG.
+. "${AHPPA_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/ahppa_env.sh"   # paths: AHPPA_HOME, PX4_DIR, AHPPA_LOGS, ...
 set -u
-REPO=$HOME/Indoor-Drone-Navigation
-PX4_DIR=$HOME/PX4-Autopilot
+REPO=$AHPPA_HOME
 WORLD=${WORLD:-house_2floor}
 MODEL=gz_x500_depth_360
-LOG=$HOME/flight_logs/$(date +%Y-%m-%d_%H-%M)
-mkdir -p "$LOG"; ln -sfn "$LOG" $HOME/flight_logs/latest
+LOG=$AHPPA_LOGS/$(date +%Y-%m-%d_%H-%M)
+mkdir -p "$LOG"; ln -sfn "$LOG" $AHPPA_LOGS/latest
 SRC_ROS="source /opt/ros/humble/setup.bash"
-SRC_GZ="$SRC_ROS && source $HOME/gz_ws/install/setup.bash"
-SRC_PX4="$SRC_ROS && source $HOME/px4_ros_ws/install/setup.bash"
 
 tmux kill-session -t flight 2>/dev/null
 pkill -f navigator_; pkill -f cloud_merger.py; pkill -f tf_broadcaster; pkill -f octomap_server_node

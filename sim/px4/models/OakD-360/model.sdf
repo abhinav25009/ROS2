@@ -12,7 +12,7 @@
 <sensor name="depth_front" type="depth_camera">
   <gz_frame_id>cam_front_link</gz_frame_id>
   <pose>0 0 0 0 0 0</pose>
-  <camera>
+  <camera><visibility_mask>4294967293</visibility_mask>
     <horizontal_fov>1.6</horizontal_fov>
     <image>
       <width>160</width>
@@ -29,7 +29,7 @@
 <sensor name="depth_right" type="depth_camera">
   <gz_frame_id>cam_right_link</gz_frame_id>
   <pose>0 0 0 0 0 -1.5708</pose>
-  <camera>
+  <camera><visibility_mask>4294967293</visibility_mask>
     <horizontal_fov>1.6</horizontal_fov>
     <image>
       <width>160</width>
@@ -46,7 +46,7 @@
 <sensor name="depth_rear" type="depth_camera">
   <gz_frame_id>cam_rear_link</gz_frame_id>
   <pose>0 0 0 0 0 3.14159</pose>
-  <camera>
+  <camera><visibility_mask>4294967293</visibility_mask>
     <horizontal_fov>1.6</horizontal_fov>
     <image>
       <width>160</width>
@@ -63,7 +63,7 @@
 <sensor name="depth_left" type="depth_camera">
   <gz_frame_id>cam_left_link</gz_frame_id>
   <pose>0 0 0 0 0 1.5708</pose>
-  <camera>
+  <camera><visibility_mask>4294967293</visibility_mask>
     <horizontal_fov>1.6</horizontal_fov>
     <image>
       <width>160</width>
@@ -80,7 +80,7 @@
 <sensor name="depth_up" type="depth_camera">
   <gz_frame_id>cam_up_link</gz_frame_id>
   <pose>0 0 0 0 -1.5708 0</pose>
-  <camera>
+  <camera><visibility_mask>4294967293</visibility_mask>
     <horizontal_fov>1.6</horizontal_fov>
     <image>
       <width>160</width>

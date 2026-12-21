@@ -8,6 +8,17 @@ The drone uses its depth camera as its only sensor. It discovers rooms, doorways
 
 ![Frontier Exploration Complete — Drone autonomously mapped all 3 rooms](Demo_Pic/Frontier1.png)
 
+## Quick start
+
+Clone anywhere and run; no paths to edit. Details, Docker and all options: [docs/QUICKSTART.md](docs/QUICKSTART.md).
+
+```bash
+./ahppa setup --deps   # first time (Ubuntu 22.04; needs sudo)
+./ahppa test           # planner self-tests
+./ahppa fly v31        # one flight in the glass test room
+./ahppa tower3 dv --people   # three-floor building with walking people
+```
+
 ---
 
 ## Table of Contents
