@@ -17,6 +17,17 @@ STATE = os.environ.get('AHPPA_PEOPLE_FILE', '/tmp/ahppa_dyn.json')   # S28: grou
 STILL = D.get('still', [])                                            # [name, x, y, floor_z, height]
 node = Node(); SIM = [None]
 node.subscribe(Clock, f'/world/{W}/clock', lambda m: SIM.__setitem__(0, m.sim.sec + m.sim.nsec * 1e-9))
+DRONE = [None]                                                        # AHPPA-S28r: drone truth, so the detector can be relative
+
+
+def _drone_cb(m):
+    for p in m.pose:
+        if 'x500' in p.name.lower():
+            DRONE[0] = [p.position.x, p.position.y, p.position.z]
+            return
+
+
+node.subscribe(Pose_V, f'/world/{W}/dynamic_pose/info', _drone_cb)
 
 
 def walker_xy(wps, t):
@@ -84,7 +95,7 @@ while True:
         objs.append([n, 'person', x, y, fz, 0.3, h])
     try:
         with open(STATE + '.tmp', 'w') as f:
-            json.dump({'t': t, 'objs': objs}, f)
+            json.dump({'t': t, 'objs': objs, 'drone': DRONE[0]}, f)
         os.replace(STATE + '.tmp', STATE)
     except OSError:
         pass

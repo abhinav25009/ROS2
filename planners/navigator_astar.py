@@ -1195,7 +1195,16 @@ class AutonomousNavigator(Node):
         if self._safe_landing:
             self._resume_check(now)                                                  # AHPPA-S19b
             return True     # AHPPA-S7A: a safety landing is final unless AHPPA_RESUME=1
-        st = self._safe.odom_state(now, self._t_odom if self._t_odom is not None else now)
+        # AHPPA-S28v: a long replan blocks this node's executor, so odometry piles up unread and looks
+        # stale. Count odometry age only from when the loop last ran normally, not across its own stall.
+        lt = getattr(self, '_s28v_tick', None)
+        self._s28v_tick = now
+        if lt is not None and now - lt > float(os.environ.get('AHPPA_LOOP_STALL_S', '0.5')):
+            self._s28v_resume = now
+            self._s28v_n = getattr(self, '_s28v_n', 0) + 1
+        t_od = self._t_odom if self._t_odom is not None else now
+        t_od = max(t_od, getattr(self, '_s28v_resume', -1e9))
+        st = self._safe.odom_state(now, t_od)
         if st == 'ok' or self.state not in ('NAVIGATING', 'RETRY_WAIT'):
             return False
         if st == 'land' and not self._safe_landing:
@@ -2009,6 +2018,7 @@ class AutonomousNavigator(Node):
             from ahppa import people as _pp
         self._ppl = _pp.Tracker(int(os.environ.get('AHPPA_SEED', '0')))
         self._ppl_yield, self._ppl_cool, self._ppl_chk, self._ppl_log, self._ppl_rp = None, -1e9, -1e9, -1e9, -1e9
+        self._ppl_wait = None                                    # AHPPA-S28s
         self._ppl_local = []
         nav, orig = self, _ahppa.report_stuck
 
@@ -2060,6 +2070,54 @@ class AutonomousNavigator(Node):
             prev = cur
         return None
 
+    PEOPLE_WAIT = os.environ.get('AHPPA_PEOPLE_WAIT', '1') == '1'          # AHPPA-S28s
+    PEOPLE_WAIT_R = float(os.environ.get('AHPPA_PEOPLE_WAIT_R', '4.0'))
+    PEOPLE_GAP_S = float(os.environ.get('AHPPA_PEOPLE_GAP_S', '0.6'))
+    PEOPLE_LANE_R = float(os.environ.get('AHPPA_PEOPLE_LANE_R', '1.0'))       # AHPPA-S28t
+    PEOPLE_WAIT_MAX = float(os.environ.get('AHPPA_PEOPLE_WAIT_MAX', '25'))
+
+    def _s28t_off_lane(self, now):
+        """AHPPA-S28t: where to hold. A person who paces (e.g. across a doorway) walks the same lane again, so
+        hold out of the lane they walked in the last 40 s: the smallest move (ENU dx, dy, at most 1.6 m) that
+        leaves PEOPLE_LANE_R to every recent footprint on this storey, through mapped-free space."""
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        pts = [(p[1], p[2]) for p in getattr(self._ppl, 'hist', [])
+               if now - p[0] < 40.0 and p[3] - 0.2 <= z < p[3] + 3.0 and math.hypot(p[1] - x, p[2] - y) < 4.0]
+        R = self.PEOPLE_LANE_R
+        def clear_of(qx, qy):
+            return min((math.hypot(qx - px, qy - py) for px, py in pts), default=99.0)
+        if not pts or clear_of(x, y) >= R:
+            return 0.0, 0.0
+        best, bd = None, -1.0
+        for dist in (0.4, 0.8, 1.2, 1.6):
+            for k in range(16):
+                a = k * math.pi / 8.0
+                ux, uy = math.cos(a), math.sin(a)
+                qx, qy = x + ux * dist, y + uy * dist
+                c = clear_of(qx, qy)
+                if c <= bd:
+                    continue
+                if not all(self.octomap_3d.is_column_clear(x + ux * f, y + uy * f, z - 0.4, z + 0.4, xy_radius=0.5)
+                           for f in [dist * j / 4.0 for j in range(1, 5)]):
+                    continue
+                best, bd = (ux * dist, uy * dist), c
+            if bd >= R:
+                break
+        if best is None:
+            return 0.0, 0.0
+        print(f"  ↔  [S28t] holding {math.hypot(*best):.1f} m out of the walking lane ({bd:.2f} m from it)")
+        return best
+
+    def _s28s_wait_start(self, now, why):
+        """AHPPA-S28s: hold where we are until the path ahead has been free of people for PEOPLE_GAP_S,
+        instead of replanning straight back into a person who paces across a doorway."""
+        dx, dy = self._s28t_off_lane(now)                           # AHPPA-S28t
+        self._ppl_wait = dict(t0=now, until=now + self.PEOPLE_WAIT_MAX, clear=None, who='',
+                              nx=float(self.px4_pos[0]) + dy, ny=float(self.px4_pos[1]) + dx,
+                              nz=float(self.px4_pos[2]))
+        _ahppa.STATS['people_wait'] = _ahppa.STATS.get('people_wait', 0) + 1
+        print(f"  ⏸  [S28s] {why} - holding for a gap (max {self.PEOPLE_WAIT_MAX:.0f} s)")
+
     def _people_tick(self):
         """True when it commanded the drone this tick (yielding, or a replan)."""
         if self._ppl is None or self.gz_pos is None or self.px4_pos is None:
@@ -2080,6 +2138,9 @@ class AutonomousNavigator(Node):
                 self._send_position(yd['nx'], yd['ny'], yd['nz'], yaw=self.current_yaw)
                 return True
             self._ppl_yield, self._ppl_cool = None, now
+            if self.PEOPLE_WAIT:                                   # AHPPA-S28s
+                self._s28s_wait_start(now, 'after the side-step')
+                return True
             print('  🚶 [people] clear - replanning')
             self._replan()
             return True
@@ -2114,6 +2175,7 @@ class AutonomousNavigator(Node):
                 if go is None:
                     continue
                 ax, ay = go
+                self._ppl_wait = None                              # AHPPA-S28s
                 self._ppl_yield = dict(until=now + 1.5, nx=float(self.px4_pos[0]) + ay * step,
                                        ny=float(self.px4_pos[1]) + ax * step, nz=float(self.px4_pos[2]))
                 _ahppa.STATS['people_yield'] = _ahppa.STATS.get('people_yield', 0) + 1
@@ -2121,9 +2183,28 @@ class AutonomousNavigator(Node):
                       f"stepping {step:.1f} m to ({x + ax * step:.2f}, {y + ay * step:.2f})")
                 self._send_position(self._ppl_yield['nx'], self._ppl_yield['ny'], self._ppl_yield['nz'], yaw=self.current_yaw)
                 return True
+        wt = self._ppl_wait                                        # AHPPA-S28s: hold for a gap
+        if wt is not None:
+            blk = self._people_on_path(tr, z) if (tr and self.waypoints) else None
+            if blk is None:
+                wt['clear'] = wt['clear'] or now
+            else:
+                wt['clear'], wt['who'] = None, blk['name']
+            if (wt['clear'] is not None and now - wt['clear'] >= self.PEOPLE_GAP_S) or now > wt['until']:
+                self._ppl_wait, self._ppl_rp, self._ppl_wend = None, now, now
+                print(f"  ⏯  [S28s] {'gap - going' if now <= wt['until'] else 'waited too long - going anyway'}"
+                      f" after {now - wt['t0']:.1f} s")
+                self._replan()
+                return True
+            self._send_position(wt['nx'], wt['ny'], wt['nz'], yaw=self.current_yaw)
+            return True
         if tr and self.waypoints and now - self._ppl_chk > 0.5 and now - self._ppl_rp > 3.0:
             self._ppl_chk = now
             t = self._people_on_path(tr, z)
+            if t is not None and self.PEOPLE_WAIT and now - getattr(self, '_ppl_wend', -1e9) > 3.0 \
+                    and math.hypot(t['x'] - x, t['y'] - y) < self.PEOPLE_WAIT_R:
+                self._s28s_wait_start(now, f"{t['kind']} {t['name']} is crossing the path")
+                return True
             if t is not None:
                 self._ppl_rp = now
                 print(f"  🚶 [people] {t['kind']} {t['name']} will cross the path - replanning round it")
@@ -3107,6 +3188,17 @@ class AutonomousNavigator(Node):
         mid = 3.2 * st + 1.0 <= zc <= 3.2 * st + 2.6               # AHPPA-S28p: clearly inside storey st
         if cur is None or inz or mid:                         # (not near a slab, where noise could mislead)
             self._s28n_storey = cur = st
+        cap = float(os.environ.get('AHPPA_STOREY_MAX_AGL', '2.4'))   # AHPPA-S28u: ceiling cap (3.0 m storeys,
+        hi = 3.2 * (top if inz else cur) + cap                         # 0.44 m cage); setpoints that hold the
+        if -float(z_ned) > hi:                                         # current z can otherwise ratchet upward
+            t = time.time()
+            if t - getattr(self, '_s28u_said', 0) > 5:
+                self._s28u_said = t
+                import inspect
+                fr = inspect.stack()[2]
+                print(f"  🛑 [S28u] setpoint {-float(z_ned):.2f} m above the storey {top if inz else cur} ceiling cap "
+                      f"({hi:.2f} m) - clamped (from {fr.function}:{fr.lineno})")
+            return -hi
         if cur <= 0 or inz:
             return z_ned
         lo = 3.2 * cur + float(os.environ.get('AHPPA_STOREY_MIN_AGL', '1.4'))   # above glass balustrades (1.1 m)

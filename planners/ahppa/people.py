@@ -26,6 +26,7 @@ RANGE = float(os.environ.get('AHPPA_PEOPLE_RANGE', '8.0'))
 P_DET = float(os.environ.get('AHPPA_PEOPLE_PDET', '0.9'))
 NOISE = float(os.environ.get('AHPPA_PEOPLE_NOISE', '0.08'))
 STOREY = float(os.environ.get('AHPPA_PEOPLE_STOREY', '3.2'))
+RELATIVE = os.environ.get('AHPPA_PEOPLE_RELATIVE', '1') == '1'   # AHPPA-S28r
 def same_storey(z, floor_z):
     """The drone (altitude z) is on the storey whose floor is at floor_z (slab 0.2 m below the next floor)."""
     return floor_z - 0.2 <= z < floor_z + STOREY - 0.2
@@ -55,7 +56,12 @@ class Tracker:
             except (OSError, ValueError):
                 d = None
             if d:
+                # AHPPA-S28r: a real detector measures people relative to the drone, so a person lands in the
+                # drone's own (drifting) frame: shift ground truth by (estimate - truth) of the drone.
+                tru = d.get('drone') if RELATIVE else None
+                ex, ey = (x - tru[0], y - tru[1]) if tru else (0.0, 0.0)
                 for name, kind, ox, oy, oz, r, h in d.get('objs', []):
+                    ox, oy = ox + ex, oy + ey
                     if not same_storey(z, oz):
                         continue                      # another storey: occluded
                     if math.hypot(ox - x, oy - y) > RANGE:
