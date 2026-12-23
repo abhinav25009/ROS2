@@ -57,7 +57,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(_HERE))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, REPO_ROOT)
 
-from planners.planner_3d import MultiLayerPlanner, Z_LAYERS   # noqa: E402
+from planners.planner_3d import MultiLayerPlanner, Z_LAYERS, DEFAULT_LAYER   # noqa: E402
 from clearance_feature import ClearanceEstimator              # noqa: E402
 from dispatcher import (HysteresisDispatcher, OPEN, MEDIUM,   # noqa: E402
                         DENSE, ESCAPE)
@@ -156,6 +156,8 @@ MEMORY_EXTRA_M = float(os.environ.get('AHPPA_V3_MEMORY_EXTRA_M', '0.3'))
 # space nothing changes (full BAR_W / 2).
 GAP_AWARE = os.environ.get('AHPPA_V3_GAP_AWARE', '0') not in ('0', '', 'false')
 OPEN_MIN = float(os.environ.get('AHPPA_V3_OPEN_MIN', '0.5'))
+EXTEND = os.environ.get('AHPPA_V3_EXTEND', '0') == '1'                    # AHPPA-S29c
+EXT_MAX = float(os.environ.get('AHPPA_V3_EXT_MAX', '4.0'))
 # AHPPA-S7B v3.3: start relief under drift (see _relieve)
 RELIEF = os.environ.get('AHPPA_V3_RELIEF', '0') not in ('0', '', 'false')
 RELIEF_EPS = 0.05                   # the drone may not get closer than (current distance - this)
@@ -194,6 +196,9 @@ if BUMPER:
 PRUNE = os.environ.get('AHPPA_V3_PRUNE', '0') == '1'       # AHPPA-S22
 PRUNE_MAX = int(os.environ.get('AHPPA_V3_PRUNE_MAX', '1'))
 MEMORY = []                         # dicts: cx, cy, hx, hy (unit heading), t
+PASS = os.environ.get('AHPPA_V3_PASS', '1') == '1'                    # AHPPA-S29l
+FREE_PTS = []                       # (x, y): points the drone flew through (trim bar ends)
+PASS_LOG = []                       # (t, kind, x, y)
 SONAR_THIN = os.environ.get('AHPPA_SONAR_THIN', '0') == '1'           # AHPPA-S20
 SONAR_THIN_M = float(os.environ.get('AHPPA_SONAR_THIN_M', '0.45'))
 # AHPPA-S28: people-aware layer. The navigator fills these from its tracker (ahppa/people.py).
@@ -201,6 +206,7 @@ VZONES = [tuple(float(v) for v in z.split(',')) for z in os.environ.get('AHPPA_V
 SLAB_IDX = tuple(int(v) for v in os.environ.get('AHPPA_SLAB_LAYERS', '').split(',') if v.strip())   # AHPPA-S28f
 STOREY_LOCK = tuple(int(v) for v in os.environ.get('AHPPA_STOREY_LOCK', '').split(',') if v.strip())   # AHPPA-S28b
 PEOPLE = []                          # active tracks: dict(name, kind, x, y, z0, r, h, vx, vy, t)
+LANES = []                           # AHPPA-S30b: dict(x0, y0, x1, y1, r, z0, h, until, name)
 PEOPLE_HIST = []                     # (t, x, y, z0, h) recent track points (phantom-voxel clearing)
 PEOPLE_EXTRA_M = float(os.environ.get('AHPPA_PEOPLE_EXTRA_M', '0.35'))
 PEOPLE_CLEAR_Z = float(os.environ.get('AHPPA_PEOPLE_CLEAR_Z', '0.5'))
@@ -229,8 +235,28 @@ def enabled():
     return os.environ.get('AHPPA_PORTFOLIO', '0') not in ('0', '', 'false')
 
 
-SLAB = os.environ.get('AHPPA_V3_SLAB', '0') == '1'                         # AHPPA-S24
-SLAB_H = float(os.environ.get('AHPPA_V3_SLAB_H', '0.35'))
+SLAB = os.environ.get('AHPPA_V3_SLAB', '1' if os.environ.get('AHPPA_VOXEL', '0') == '1' else '0') == '1'   # S24; S30c
+SLAB_H = float(os.environ.get('AHPPA_V3_SLAB_H', '0.45' if os.environ.get('AHPPA_VOXEL', '0') == '1' else '0.35'))
+SLAB_FULL = os.environ.get('AHPPA_V3_SLAB_FULL', '1') == '1'                 # AHPPA-S30c
+SLAB_FULL_D = 1.5
+
+
+def _slab_full_mark():
+    """AHPPA-S30c: two contacts within SLAB_FULL_D at heights more than SLAB_H apart -> both full height."""
+    if not SLAB_FULL:
+        return
+    for i, m in enumerate(MEMORY):
+        if m.get('full') or m.get('cz') is None:
+            continue
+        for n in MEMORY[:i] + MEMORY[i + 1:]:
+            if n.get('cz') is None:
+                continue
+            if math.hypot(m['cx'] - n['cx'], m['cy'] - n['cy']) <= SLAB_FULL_D and abs(m['cz'] - n['cz']) > SLAB_H:
+                if not (m.get('full') and n.get('full')):
+                    print(f"  🧱 [S30c] contacts at {min(m['cz'], n['cz']):.1f} m and {max(m['cz'], n['cz']):.1f} m on one "
+                          f"surface: treating it as full height", flush=True)
+                m['full'] = n['full'] = True
+                break
 LAST_Z = None
 
 
@@ -276,7 +302,24 @@ def _seg_dist(x, y, sg):
     return math.hypot(x - x0 - t * dx, y - y0 - t * dy)
 
 
-def report_stuck(x, y, hx, hy, source='fast'):
+DOUBT = os.environ.get('AHPPA_DOUBT', '1') == '1'                                # AHPPA-S30a
+DOUBT_TTL = float(os.environ.get('AHPPA_DOUBT_TTL', '20'))
+DOUBT_CONFIRM_D = 1.0
+
+
+def _doubt_expire():
+    """AHPPA-S30a: drop doubtful barriers older than DOUBT_TTL that no later contact confirmed."""
+    if not DOUBT:
+        return
+    t = CLOCK()
+    old = [m for m in MEMORY if m.get('doubt') and t - m['t'] >= DOUBT_TTL]
+    if old:
+        MEMORY[:] = [m for m in MEMORY if not (m.get('doubt') and t - m['t'] >= DOUBT_TTL)]
+        print(f"  🌫️ [S30a] {len(old)} doubtful contact(s) expired unconfirmed after {DOUBT_TTL:.0f} s "
+              f"({len(MEMORY)} barriers left)", flush=True)
+
+
+def report_stuck(x, y, hx, hy, source='fast', doubt=False):
     """v3: the drone is stuck at (x, y) while trying to move along (hx, hy).
     Remember a barrier there and make the next plan an ESCAPE plan. No-op
     unless AHPPA_V3=1. Returns True if a barrier was stored."""
@@ -286,12 +329,23 @@ def report_stuck(x, y, hx, hy, source='fast'):
     n = (hx * hx + hy * hy) ** 0.5
     if n < 1e-6:
         return False
-    MEMORY.append(dict(cx=x + hx / n * BAR_D, cy=y + hy / n * BAR_D,
-                       hx=hx / n, hy=hy / n, t=CLOCK(), src=source, cz=LAST_Z))   # AHPPA-S24: cz
+    _cx, _cy = x + hx / n * BAR_D, y + hy / n * BAR_D                              # AHPPA-S30a
+    _conf = [m for m in MEMORY if math.hypot(m['cx'] - _cx, m['cy'] - _cy) <= DOUBT_CONFIRM_D]
+    if DOUBT and _conf:
+        if any(m.get('doubt') for m in _conf):
+            print(f"  ✔️ [S30a] a second contact confirms {sum(1 for m in _conf if m.get('doubt'))} doubtful "
+                  f"barrier(s) nearby", flush=True)
+        for m in _conf:
+            m['doubt'] = False
+        doubt = False
+    MEMORY.append(dict(cx=_cx, cy=_cy,
+                       hx=hx / n, hy=hy / n, t=CLOCK(), src=source, cz=LAST_Z,   # AHPPA-S24: cz
+                       doubt=bool(DOUBT and doubt)))
     del MEMORY[:-MEMORY_MAX]
     _escape_request = True
     print(f"  🧱 [portfolio] stuck ({source}) at ({x:.2f}, {y:.2f}) heading "
-          f"({hx / n:+.2f}, {hy / n:+.2f}) -> barrier #{len(MEMORY)}, next plan in ESCAPE")
+          f"({hx / n:+.2f}, {hy / n:+.2f}) -> barrier #{len(MEMORY)}, next plan in ESCAPE"
+          + (" [S30a: DOUBTFUL, expires unless confirmed]" if MEMORY[-1].get('doubt') else ""))
     if DV_TARGET is not None and _seg_dist(x, y, DV_TARGET['seg']) < 1.2:     # AHPPA-S15
         VERIFIED.append(DV_TARGET['seg'])
         print(f"  ✅ [DV] the touch confirms pane {DV_TARGET['k']}: mapped as a full wall "
@@ -374,14 +428,22 @@ def memory_segments(mem=None, kind='bar', fuse=None, free_len=None, clearance=0.
     leave `clearance` of opening before the next mapped obstacle."""
     if mem is None:
         _bumper_expire()  # AHPPA-S3
+        _doubt_expire()   # AHPPA-S30a
     mem = MEMORY if mem is None else mem
     fuse = FUSE if fuse is None else fuse
     if kind == 'dot':
         return [(m['cx'], m['cy'], m['cx'], m['cy']) for m in mem]
-    half = BAR_W / 2 if kind == 'bar' else HULL_EXT
-    clip = kind == 'bar' and GAP_AWARE and free_len is not None
+    isbar = kind in ('bar', 'barx')                                     # AHPPA-S29c2
+    half = BAR_W / 2 if isbar else HULL_EXT
+    clip = isbar and GAP_AWARE and free_len is not None
 
     def ext(px, py, ux, uy):
+        if kind == 'barx' and free_len is not None:                    # AHPPA-S29c/c2
+            d = free_len(px, py, ux, uy, EXT_MAX)
+            if d < EXT_MAX - 1e-6:
+                return max(HULL_EXT, d + 0.1)          # join the frame (+0.1: overlap its cells)
+            if not clip:
+                return half
         if not clip:
             return half
         d = free_len(px, py, ux, uy, half + clearance)
@@ -391,7 +453,7 @@ def memory_segments(mem=None, kind='bar', fuse=None, free_len=None, clearance=0.
     for c in (_clusters(mem) if fuse else [[i] for i in range(len(mem))]):
         if len(c) == 1:
             m = mem[c[0]]
-            _hx, _hy = _snap_dir(m['hx'], m['hy']) if kind == 'bar' else (m['hx'], m['hy'])   # AHPPA-S23
+            _hx, _hy = _snap_dir(m['hx'], m['hy']) if isbar else (m['hx'], m['hy'])   # AHPPA-S23
             ctr, d, lo, hi = np.array([m['cx'], m['cy']]), np.array([-_hy, _hx]), 0.0, 0.0
         else:
             pts = np.array([[mem[j]['cx'], mem[j]['cy']] for j in c])
@@ -400,10 +462,71 @@ def memory_segments(mem=None, kind='bar', fuse=None, free_len=None, clearance=0.
             t = (pts - ctr) @ d
             lo, hi = t.min(), t.max()
         e0, e1 = ctr + d * lo, ctr + d * hi
-        a = e0 - d * ext(e0[0], e0[1], -d[0], -d[1])
-        b = e1 + d * ext(e1[0], e1[1], d[0], d[1])
+        ea, eb = ext(e0[0], e0[1], -d[0], -d[1]), ext(e1[0], e1[1], d[0], d[1])
+        if isbar and FREE_PTS:                                              # AHPPA-S29l: trim at free points
+            nrm = np.array([-d[1], d[0]])
+            for fx, fy in FREE_PTS:
+                q = np.array([fx, fy]) - ctr
+                if abs(q @ nrm) > 0.3:
+                    continue
+                tq = q @ d
+                if tq < lo:
+                    ea = min(ea, max(0.0, lo - tq - 0.5))
+                elif tq > hi:
+                    eb = min(eb, max(0.0, tq - hi - 0.5))
+        a = e0 - d * ea
+        b = e1 + d * eb
         segs.append((a[0], a[1], b[0], b[1]))
     return segs
+
+
+def _seg_cross(p0, p1, q0, q1):
+    """Intersection point of segments p0p1 and q0q1, or None."""
+    r = (p1[0] - p0[0], p1[1] - p0[1]); sv = (q1[0] - q0[0], q1[1] - q0[1])
+    den = r[0] * sv[1] - r[1] * sv[0]
+    if abs(den) < 1e-12:
+        return None
+    w = (q0[0] - p0[0], q0[1] - p0[1])
+    t = (w[0] * sv[1] - w[1] * sv[0]) / den
+    u = (w[0] * r[1] - w[1] * r[0]) / den
+    if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+        return (p0[0] + t * r[0], p0[1] + t * r[1])
+    return None
+
+
+def report_pass(x0, y0, x1, y1):
+    """AHPPA-S29l: the drone moved from (x0, y0) to (x1, y1) with no impact. Returns what changed or None."""
+    if not PASS or not V3 or BUMPER or not MEMORY:
+        return None
+    cl = _clusters(MEMORY) if FUSE else [[i] for i in range(len(MEMORY))]
+    for c in cl:
+        sg = memory_segments([MEMORY[j] for j in c], 'bar')
+        if not sg:
+            continue
+        a0, b0, a1, b1 = sg[0]
+        p = _seg_cross((x0, y0), (x1, y1), (a0, b0), (a1, b1))
+        if p is None:
+            continue
+        pts = np.array([[MEMORY[j]['cx'], MEMORY[j]['cy']] for j in c])
+        ctr = pts.mean(0)
+        if len(c) > 1:
+            d = np.linalg.svd(pts - ctr)[2][0]
+        else:
+            d = np.array([-MEMORY[c[0]]['hy'], MEMORY[c[0]]['hx']])
+        t = (pts - ctr) @ d
+        tp = (np.array(p) - ctr) @ d
+        if t.min() - 0.3 <= tp <= t.max() + 0.3:
+            gone = set(c)
+            MEMORY[:] = [m for j, m in enumerate(MEMORY) if j not in gone]
+            PASS_LOG.append((CLOCK(), 'forget', p[0], p[1]))
+            print(f"  🕊️  [S29l] flew through a remembered wall at ({p[0]:.2f}, {p[1]:.2f}) between its contacts "
+                  f"with no impact: the pane is gone, forgetting {len(gone)} contact(s)")
+            return 'forget'
+        FREE_PTS.append((float(p[0]), float(p[1])))
+        PASS_LOG.append((CLOCK(), 'trim', p[0], p[1]))
+        print(f"  ✂️  [S29l] flew through the guessed end of a remembered wall at ({p[0]:.2f}, {p[1]:.2f}): trimming it there")
+        return 'trim'
+    return None
 
 
 def ladder():
@@ -412,7 +535,8 @@ def ladder():
         return ('none',)
     if REPOSITION:                      # AHPPA-S9: Theorem 3 plans at hull level
         return ('hull', 'dot', 'none') if FUSE else ('dot', 'none')
-    return ('bar', 'hull', 'dot', 'none') if FUSE else ('bar', 'dot', 'none')
+    x = ('barx',) if EXTEND else ()                                     # AHPPA-S29c2
+    return x + (('bar', 'hull', 'dot', 'none') if FUSE else ('bar', 'dot', 'none'))
 
 
 def clear_memory():
@@ -465,7 +589,7 @@ class PortfolioPlanner(MultiLayerPlanner):
         g = super()._build_layer_grid(base_grid, z_alt)
         if not PEOPLE_HIST:
             return g
-        pts = [(x, y) for (_, x, y, z0, h) in PEOPLE_HIST if z0 - 0.3 <= z_alt <= z0 + h + 0.3]
+        pts = [(x, y) for (_, x, y, z0, h) in (q[:5] for q in PEOPLE_HIST) if z0 - 0.3 <= z_alt <= z0 + h + 0.3]   # AHPPA-S29e2
         if not pts:
             return g
         g = np.array(g, copy=True)
@@ -483,6 +607,37 @@ class PortfolioPlanner(MultiLayerPlanner):
             sub = g[r0:r1, c0:c1]
             sub[disk] = 0
         return g
+
+    def _apply_lanes(self, sx, sy, gx, gy):
+        """AHPPA-S30b: block each remembered walking lane (a capsule) on the layers the walker occupies."""
+        tnow = CLOCK()
+        LANES[:] = [q for q in LANES if q['until'] > tnow]
+        if not LANES:
+            return
+        L = len(self.layer_grids)
+        res, H, W = self.resolution, self.height, self.width
+        xs = self.origin_x + (np.arange(W) + 0.5) * res
+        ys = self.origin_y + (np.arange(H) + 0.5) * res
+        blk = np.zeros((L, H, W), dtype=bool)
+        for q in LANES:
+            lay = [i for i, zl in enumerate(list(Z_LAYERS)[:L]) if q['z0'] - 0.5 <= zl <= q['z0'] + q['h'] + PEOPLE_CLEAR_Z]
+            if not lay:
+                continue
+            R = q['r'] + self.safety_margin_m
+            dx, dy = q['x1'] - q['x0'], q['y1'] - q['y0']
+            L2 = max(dx * dx + dy * dy, 1e-9)
+            px, py = xs[None, :] - q['x0'], ys[:, None] - q['y0']
+            t = np.clip((px * dx + py * dy) / L2, 0.0, 1.0)
+            d2 = (px - t * dx) ** 2 + (py - t * dy) ** 2
+            cap = d2 <= R * R
+            for ex, ey in ((sx, sy), (gx, gy)):               # never over the start or goal
+                cap &= (xs[None, :] - ex) ** 2 + (ys[:, None] - ey) ** 2 > 0.5 ** 2
+            for i in lay:
+                blk[i] |= cap
+        if blk.any():
+            self.layer_grids = [np.where(blk[i], 1, g).astype(np.asarray(g).dtype) for i, g in enumerate(self.layer_grids)]
+            self._grids = np.asarray(self._grids, dtype=bool) | blk
+            print(f"    [S30b] {len(LANES)} walking lane(s) blocked - looking for another route", flush=True)
 
     def _apply_people(self, sx, sy, gx, gy, pred=None, extra=None):
         """Block a disk round each tracked person or robot at its predicted positions, on the
@@ -781,6 +936,7 @@ class PortfolioPlanner(MultiLayerPlanner):
 
     def _with_memory_slab(self, kind, sonar, saved):                         # AHPPA-S24
         """As _with_memory, but each contact blocks only the layers near the altitude it happened at."""
+        _slab_full_mark()                                                    # AHPPA-S30c
         L = len(saved[0])
         extra = None
         vr, vc = self._verified_cells()
@@ -800,7 +956,8 @@ class PortfolioPlanner(MultiLayerPlanner):
         cache, masks = {}, []
         for li in range(L):
             zl = Z_LAYERS[li] if li < len(Z_LAYERS) else None
-            sub = [m for m in MEMORY if m.get('cz') is None or zl is None or abs(m['cz'] - zl) <= SLAB_H]
+            sub = [m for m in MEMORY if m.get('cz') is None or zl is None or m.get('full')
+                   or abs(m['cz'] - zl) <= SLAB_H]                          # AHPPA-S30c: full-height marks
             key = tuple(id(m) for m in sub)
             if key not in cache:
                 mk = None
@@ -921,16 +1078,17 @@ class PortfolioPlanner(MultiLayerPlanner):
         if not enabled():
             return super().plan(sx, sy, gx, gy, start_layer, goal_layer)
         L = len(Z_LAYERS)
-        sl = 1 if start_layer is None else int(start_layer)
+        sl = DEFAULT_LAYER if start_layer is None else int(start_layer)      # AHPPA-S30c
         sl = max(0, min(L - 1, sl))
         gl = sl if goal_layer is None else int(goal_layer)
         gl = max(0, min(L - 1, gl))
         deadlock = bool(WATCHDOG.tripped)
         base = (list(self.layer_grids), self._grids)                     # AHPPA-S28c
-        for rung in (('full',) if not PEOPLE else ('full', 'now', 'off')):   # S28e: 'off' = yield reflex only
+        for rung in (('full',) if not (PEOPLE or LANES) else ('full', 'now', 'off')):   # S28e; S30b: lanes too
             self.layer_grids, self._grids = list(base[0]), base[1]
             if rung == 'full':
                 self._apply_people(sx, sy, gx, gy)            # AHPPA-S28
+                self._apply_lanes(sx, sy, gx, gy)             # AHPPA-S30b
             elif rung == 'off':
                 print('    [people] still sealed; planning without the keep-out (yield reflex only)')
                 STATS['people_off'] = STATS.get('people_off', 0) + 1

@@ -904,6 +904,24 @@ class AutonomousNavigator(Node):
             self.create_subscription(_ESF, '/fmu/out/estimator_status_flags', self._esf_cb, qos)
             print('  [safety] watching EKF2 vision fusion (estimator_status_flags.cs_ev_pos)')
         self._safe_why, self._safe_mem, self._t_odom, self._safe_landing = None, 0, None, False
+        self._bat, self._bat_rtl, self._bat_log = [], False, -1e9                    # AHPPA-S29f
+        self._fresh, self._anc_t = None, -1e9                                       # AHPPA-S29m
+        self._lc = None                                                             # AHPPA-S30f
+        if self.LOOP:
+            from std_msgs.msg import Float32MultiArray as _F32A
+            self._lc = dict(cells={}, t_upd=-1e9, t_match=-1e9, hold=-1e9, n=0, pts=None,
+                            pub=self.create_publisher(_F32A, '/ahppa/loop_correction', 10), F=_F32A)
+            self.create_subscription(PointCloud2, os.environ.get('AHPPA_LOOP_TOPIC', '/fused_points'),
+                                     self._s30f_cb, qos)
+            print('  🔁 [S30f] loop closure: matching the live scan to places seen before', flush=True)
+        if self.ANCHOR:
+            self.create_subscription(PointCloud2, os.environ.get('AHPPA_ANCHOR_TOPIC', '/fused_points'),
+                                     self._s29m_cb, qos)
+            print('  ⚓ [S29m] anchoring contact walls to the live depth cloud')
+        if self.BAT_RTL:
+            from px4_msgs.msg import BatteryStatus as _BS
+            self.create_subscription(_BS, os.environ.get('AHPPA_BAT_TOPIC', '/fmu/out/battery_status_v1'), self._s29f_bat_cb, qos)   # AHPPA-S29f2: PX4 versions the topic name
+            print(f'  🔋 [S29f] low-battery return ON (reserve {self.BAT_RESERVE:.0%})')
         self._safe_tprint = -1e9
 
         # ── Control timer: 20 Hz ──
@@ -1192,6 +1210,23 @@ class AutonomousNavigator(Node):
         if mem > self._safe_mem or self._recover is not None:
             self._safe.contact(now)
         self._safe_mem = mem
+        if self.BAT_RTL and not self._safe_landing:                                  # AHPPA-S29f
+            self._s29f_bat_check(now)
+        if self.LOOP and not self._safe_landing:                                       # AHPPA-S30f
+            try:
+                self._s30f_tick(self._now())
+            except Exception as e:
+                print(f'  [S30f] loop tick failed: {e}')
+        if self.ANCHOR and _ahppa is not None and not self._safe_landing:              # AHPPA-S29m
+            try:
+                self._s29m_tick(now)
+            except Exception as e:
+                print(f'  [S29m] anchor tick failed: {e}')
+        if _ahppa is not None and not self._safe_landing and self.state == 'NAVIGATING':   # AHPPA-S29l
+            try:
+                self._s29l_pass(now)
+            except Exception as e:
+                print(f'  [S29l] pass check failed: {e}')
         if self._safe_landing:
             self._resume_check(now)                                                  # AHPPA-S19b
             return True     # AHPPA-S7A: a safety landing is final unless AHPPA_RESUME=1
@@ -1217,6 +1252,294 @@ class AutonomousNavigator(Node):
         elif st == 'hold':
             self._send_position(self.px4_pos[0], self.px4_pos[1], -self.current_alt, yaw=self.current_yaw)
         return True
+
+    BAT_RTL = os.environ.get('AHPPA_BATTERY_RTL', '0') == '1'                    # AHPPA-S29f
+    BAT_RESERVE = float(os.environ.get('AHPPA_BAT_RESERVE', '0.08'))
+    BAT_V = float(os.environ.get('AHPPA_BAT_V', '0.25'))
+
+    LOOP = os.environ.get('AHPPA_LOOP', '0') == '1'                             # AHPPA-S30f
+    LOOP_PERIOD = float(os.environ.get('AHPPA_LOOP_PERIOD', '3.0'))
+    LOOP_AGE = float(os.environ.get('AHPPA_LOOP_AGE', '25'))
+    LOOP_MIN = int(os.environ.get('AHPPA_LOOP_MIN', '60'))
+    LOOP_GAIN = float(os.environ.get('AHPPA_LOOP_GAIN', '1.5'))                  # AHPPA-S30f2: was 1.15
+    LOOP_FIT = float(os.environ.get('AHPPA_LOOP_FIT', '0.5'))
+
+    def _s30f_cb(self, msg):
+        """AHPPA-S30f: keep the latest flight-height scan (estimate frame) and grow the place map (<= 2 Hz)."""
+        lc = self._lc
+        now = self._now()
+        if self.gz_pos is None or not hasattr(self, 'yaw_enu') or now - lc['t_upd'] < 0.5:
+            return
+        P = self.octomap_3d._parse_pc2(msg)
+        if P is None or len(P) == 0:
+            return
+        P = P[(np.abs(P[:, 2]) < 0.4) & (np.hypot(P[:, 0], P[:, 1]) < 6.0) & (np.hypot(P[:, 0], P[:, 1]) > 0.5)]
+        if len(P) < 20:
+            return
+        c, s_ = math.cos(self.yaw_enu), math.sin(self.yaw_enu)
+        X = self.gz_pos[0] + c * P[:, 0] - s_ * P[:, 1]
+        Y = self.gz_pos[1] + s_ * P[:, 0] + c * P[:, 1]
+        K = np.unique(np.stack([np.floor(X / 0.1), np.floor(Y / 0.1)], 1).astype(np.int64), axis=0)
+        lc['t_upd'] = now
+        lc['pts'] = (now, (K + 0.5) * 0.1, float(self.gz_pos[0]), float(self.gz_pos[1]))
+        if now < lc['hold']:
+            return                                       # a correction is being applied: do not map mid-slew
+        cells = lc['cells']
+        for k in map(tuple, K.tolist()):
+            e = cells.get(k)
+            if e is None:
+                cells[k] = [now, now, 1]
+            else:
+                e[1] = now
+                e[2] += 1
+
+    LOOP_READJUST = os.environ.get('AHPPA_LOOP_READJUST', '1') == '1'             # AHPPA-S30g
+
+    def _s30g_readjust(self, r):
+        """AHPPA-S30g: after a loop correction, re-map what was mapped with the drifted pose and move the
+        contact walls stored in that window by the same correction."""
+        c, s_ = math.cos(r['th']), math.sin(r['th'])
+
+        def mv(x, y):
+            x0, y0 = x - r['px'], y - r['py']
+            return r['px'] + c * x0 - s_ * y0 + r['dx'], r['py'] + s_ * x0 + c * y0 + r['dy']
+        nm = 0
+        if _ahppa is not None:
+            for m in _ahppa.MEMORY:
+                if m.get('t', -1e9) >= r['cut']:
+                    m['cx'], m['cy'] = mv(m['cx'], m['cy'])
+                    m['hx'], m['hy'] = c * m['hx'] - s_ * m['hy'], s_ * m['hx'] + c * m['hy']
+                    nm += 1
+        x0, y0, x1, y1 = r['box']
+        (ax, ay), (bx, by) = mv(x0, y0), mv(x1, y1)
+        x0, x1, y0, y1 = min(x0, ax, bx), max(x1, ax, bx), min(y0, ay, by), max(y1, ay, by)
+        try:
+            from octomap_msgs.srv import BoundingBoxQuery
+            from geometry_msgs.msg import Point
+            if getattr(self, '_s28l_cli', None) is None:
+                self._s28l_cli = self.create_client(BoundingBoxQuery, os.environ.get(
+                    'AHPPA_OCTOMAP_CLEAR_SRV', '/octomap_server/clear_bbox'))
+            z = float(self.gz_pos[2])
+            fz = 3.2 * math.floor((z + 0.2) / 3.2)
+            req = BoundingBoxQuery.Request()
+            req.min = Point(x=x0, y=y0, z=fz + 0.05)
+            req.max = Point(x=x1, y=y1, z=fz + 3.15)
+            ok = self._s28l_cli.service_is_ready()
+            if ok:
+                self._s28l_cli.call_async(req)
+            nv = self.octomap_3d.drop_memory()
+            print(f"  🗺️ [S30g] map re-adjusted after the loop closure: {'cleared' if ok else 'could not clear'} "
+                  f"({x0:.1f}, {y0:.1f})-({x1:.1f}, {y1:.1f}) for re-mapping, {nv} stored voxels dropped, "
+                  f"{nm} contact wall(s) moved", flush=True)
+        except Exception as e:
+            print(f"  [S30g] re-adjust failed: {e}")
+
+    def _s30f_tick(self, now):
+        """AHPPA-S30f: match the live scan to old, repeatedly seen cells; publish a correction if it is clear."""
+        lc = self._lc
+        if lc is not None and lc.get('readj') and now >= lc['readj']['t']:     # AHPPA-S30g
+            self._s30g_readjust(lc.pop('readj'))
+        if lc is None or lc['pts'] is None or now - lc['t_match'] < self.LOOP_PERIOD or now < lc['hold']:
+            return
+        lc['t_match'] = now
+        t0, S, px, py = lc['pts']
+        if now - t0 > 1.0 or len(S) < self.LOOP_MIN:
+            return
+        R = 7.0
+        old = [k for k, e in lc['cells'].items() if e[0] < now - self.LOOP_AGE and e[2] >= 4
+               and abs(k[0] * 0.1 - px) < R and abs(k[1] * 0.1 - py) < R]
+        if len(old) < self.LOOP_MIN:
+            return
+        n = int(2 * R / 0.1) + 1
+        gx0, gy0 = int(math.floor((px - R) / 0.1)), int(math.floor((py - R) / 0.1))
+        G = np.zeros((n + 2, n + 2), dtype=bool)
+        O = np.array(old, dtype=np.int64)
+        oi, oj = O[:, 0] - gx0 + 1, O[:, 1] - gy0 + 1
+        ok = (oi >= 1) & (oi <= n) & (oj >= 1) & (oj <= n)
+        oi, oj = oi[ok], oj[ok]
+        G0 = np.zeros((n + 2, n + 2), dtype=bool)                  # exact cells, for breaking ties
+        G0[oi, oj] = True
+        for a in (-1, 0, 1):                             # dilate by one cell: tolerance to discretisation
+            for b in (-1, 0, 1):
+                G[oi + a, oj + b] = True
+        best, base, cand = None, 0, []
+        sx, sy = S[:, 0] - px, S[:, 1] - py
+        for th in (-2.0, -1.0, 0.0, 1.0, 2.0):
+            c, s_ = math.cos(math.radians(th)), math.sin(math.radians(th))
+            rx, ry = px + c * sx - s_ * sy, py + s_ * sx + c * sy
+            for dx in np.arange(-0.5, 0.51, 0.1):
+                for dy in np.arange(-0.5, 0.51, 0.1):
+                    i = np.floor((rx + dx) / 0.1).astype(np.int64) - gx0 + 1
+                    j = np.floor((ry + dy) / 0.1).astype(np.int64) - gy0 + 1
+                    m = (i >= 0) & (i < n + 2) & (j >= 0) & (j < n + 2)
+                    sc = int(G[i[m], j[m]].sum())
+                    if th == 0.0 and abs(dx) < 1e-6 and abs(dy) < 1e-6:
+                        base = sc
+                    cand.append((sc, int(G0[i[m], j[m]].sum()), th, float(dx), float(dy)))
+        top = max(c[0] for c in cand)
+        sc, _, th, dx, dy = max((c for c in cand if c[0] >= top - 2), key=lambda c: (c[1], c[0]))
+        if sc < self.LOOP_MIN or sc < self.LOOP_GAIN * max(base, 1) or (abs(th) < 1e-6 and math.hypot(dx, dy) < 0.05):
+            lc['prev'] = None
+            return
+        # AHPPA-S30f2: no peak on the window edge, most of the scan explained, and the same answer twice
+        edge = abs(abs(th) - 2.0) < 1e-6 or abs(abs(dx) - 0.5) < 1e-6 or abs(abs(dy) - 0.5) < 1e-6
+        if edge or sc < self.LOOP_FIT * len(S):
+            lc['rej'] = lc.get('rej', 0) + 1
+            if lc['rej'] in (1, 10, 100):
+                print(f"  🔁 [S30f2] loop match rejected ({'window edge' if edge else 'weak fit'} "
+                      f"{sc}/{len(S)}; {lc['rej']} so far)", flush=True)
+            lc['prev'] = None
+            return
+        pv = lc.get('prev')
+        lc['prev'] = (th, dx, dy)
+        if pv is None or abs(pv[0] - th) > 1.0 + 1e-6 or math.hypot(pv[1] - dx, pv[2] - dy) > 0.1 + 1e-6:
+            return
+        lc['prev'] = None
+        lc['n'] += 1
+        lc['pub'].publish(lc['F'](data=[math.radians(th), dx, dy, px, py]))
+        L = math.hypot(dx, dy)
+        lc['hold'] = now + max(L / 0.10, abs(th) / 1.0) + 2.0
+        # old cells are the reference and stay; cells first seen since then were mapped in the drifted frame
+        cut = now - self.LOOP_AGE
+        recent = [k for k, e in lc['cells'].items() if e[0] >= cut]
+        if self.LOOP_READJUST and recent:                                    # AHPPA-S30g: re-adjust after the slew
+            R_ = np.array(recent, dtype=np.float64) * 0.1
+            lc['readj'] = dict(t=lc['hold'], cut=cut, th=math.radians(th), dx=dx, dy=dy, px=px, py=py,
+                               box=(float(R_[:, 0].min()) - 0.5, float(R_[:, 1].min()) - 0.5,
+                                    float(R_[:, 0].max()) + 0.6, float(R_[:, 1].max()) + 0.6))
+        lc['cells'] = {k: e for k, e in lc['cells'].items() if e[0] < cut}
+        print(f"  🔁 [S30f] loop closure #{lc['n']}: the scan fits places seen before {sc}/{len(S)} cells against "
+              f"{base} unshifted -> correcting {th:+.1f}°, ({dx:+.2f}, {dy:+.2f}) m", flush=True)
+
+    ANCHOR = os.environ.get('AHPPA_ANCHOR', '0') == '1'                         # AHPPA-S29m
+
+    def _s29m_cb(self, msg):
+        now = self._now()
+        if self._fresh is not None and now - self._fresh[0] < 0.5:
+            return
+        if self.gz_pos is None or not hasattr(self, 'yaw_enu'):
+            return
+        P = self.octomap_3d._parse_pc2(msg)
+        if P is None or len(P) == 0:
+            return
+        P = P[(np.abs(P[:, 2]) < 0.4) & (np.hypot(P[:, 0], P[:, 1]) < 5.0)]
+        if len(P) == 0:
+            return
+        c, s_ = math.cos(self.yaw_enu), math.sin(self.yaw_enu)
+        X = self.gz_pos[0] + c * P[:, 0] - s_ * P[:, 1]
+        Y = self.gz_pos[1] + s_ * P[:, 0] + c * P[:, 1]
+        K = np.unique(np.stack([np.floor(X / 0.1), np.floor(Y / 0.1)], 1).astype(np.int64), axis=0)
+        dil = set()
+        for kx, ky in K.tolist():
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    dil.add((kx + a, ky + b))
+        self._fresh = (now, (K.astype(np.float64) + 0.5) * 0.1, dil, set(map(tuple, K.tolist())))   # AHPPA-S29m2
+
+    def _s29m_tick(self, now):
+        fr = self._fresh
+        mem = getattr(_ahppa, 'MEMORY', None)
+        if not mem or fr is None or now - fr[0] > 1.5:
+            return
+        pts, dil = fr[1], fr[2]
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        for m in mem:                                            # capture a patch for new contacts
+            if 'patch' not in m:
+                q = pts - np.array([m['cx'], m['cy']])
+                q = q[np.hypot(q[:, 0], q[:, 1]) < 2.5]
+                if len(q) >= 30:
+                    if len(q) > 300:
+                        q = q[np.linspace(0, len(q) - 1, 300).astype(int)]
+                    m['patch'] = q
+        if now - self._anc_t < 3.0:
+            return
+        self._anc_t = now
+        sh = [(dx * 0.1, dy * 0.1) for dx in range(-8, 9) for dy in range(-8, 9)]
+        for m in mem:
+            q = m.get('patch')
+            if q is None or math.hypot(m['cx'] - x, m['cy'] - y) > 5.0:
+                continue
+            ex = fr[3]
+            def score(sx, sy):
+                k = np.floor((q + np.array([m['cx'] + sx, m['cy'] + sy])) / 0.1).astype(np.int64).tolist()
+                return (sum((a, b) in dil for a, b in k) / len(q), sum((a, b) in ex for a, b in k) / len(q))
+            base = score(0.0, 0.0)
+            best, bv = (0.0, 0.0), base
+            for sx, sy in sh:
+                v = score(sx, sy)
+                if (v[0], v[1], -math.hypot(sx, sy)) > (bv[0], bv[1], -math.hypot(*best)):
+                    best, bv = (sx, sy), v
+            bs, base = bv[0], base[0]
+            if bs >= 0.5 and bs - base >= 0.15 and math.hypot(*best) >= 0.15:
+                m['cx'] += best[0]; m['cy'] += best[1]
+                m['anchored'] = m.get('anchored', 0) + 1
+                print(f"  ⚓ [S29m] contact moved ({best[0]:+.1f}, {best[1]:+.1f}) m to follow the mapped structure "
+                      f"(match {base:.2f} -> {bs:.2f})", flush=True)
+
+    NARROW_LEAD = float(os.environ.get('AHPPA_NARROW_LEAD', '0.25'))              # AHPPA-S29o
+    NARROW_CLR = float(os.environ.get('AHPPA_NARROW_CLR', '0.75'))
+
+    def _s29o_clear(self):
+        now = self._now()
+        if now - getattr(self, '_s29o_ct', -1e9) < 0.2:
+            return self._s29o_c
+        self._s29o_ct, self._s29o_c = now, float('inf')
+        V = getattr(self.octomap_3d, 'voxel_centers', None)
+        if V is None or len(V) == 0 or self.gz_pos is None:
+            return self._s29o_c
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        m = (np.abs(V[:, 2] - z) < 0.35) & (np.abs(V[:, 0] - x) < 1.5) & (np.abs(V[:, 1] - y) < 1.5)
+        if m.any():
+            self._s29o_c = float(np.hypot(V[m, 0] - x, V[m, 1] - y).min())
+        return self._s29o_c
+
+    def _s29l_pass(self, now):
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        pv = getattr(self, '_pass_prev', None)
+        mem = getattr(_ahppa, 'MEMORY', None)
+        last_c = max((m['t'] for m in mem), default=-1e9) if mem else -1e9
+        quiet = (self._recover is None and self.tilt_deg < 8.0 and _ahppa.CLOCK() - last_c > 3.0)
+        if pv is None or not quiet:
+            self._pass_prev = (x, y)
+            return
+        if math.hypot(x - pv[0], y - pv[1]) < 0.1:
+            return
+        self._pass_prev = (x, y)
+        if mem:
+            _ahppa.report_pass(pv[0], pv[1], x, y)
+
+    def _s29f_bat_cb(self, msg):
+        if msg.remaining >= 0:
+            self._bat.append((self._now(), float(msg.remaining)))
+            if len(self._bat) > 4000:
+                self._bat = self._bat[-2000:]
+
+    def _s29f_bat_check(self, now):
+        if self._bat_rtl or self.state not in ('NAVIGATING', 'RETRY_WAIT') or not self._bat:
+            return
+        home = getattr(self, '_home_xy', None)
+        if home is None or self.gz_pos is None:
+            return
+        w = [(t, b) for t, b in self._bat if now - t <= 60.0]
+        if len(w) < 10 or w[-1][0] - w[0][0] < 20.0:
+            return
+        n = len(w); mt = sum(t for t, _ in w) / n; mb = sum(b for _, b in w) / n
+        vt = sum((t - mt) ** 2 for t, _ in w)
+        rate = max(0.0, -sum((t - mt) * (b - mb) for t, b in w) / vt) if vt > 0 else 0.0
+        d = math.hypot(self.gz_pos[0] - home[0], self.gz_pos[1] - home[1])
+        need = rate * (1.5 * d / self.BAT_V + 30.0) + self.BAT_RESERVE
+        b = w[-1][1]
+        if now - self._bat_log >= 15.0:
+            self._bat_log = now
+            print(f"  🔋 [S29f] battery {b:.0%}, draining {rate * 60:.1%}/min, home {d:.1f} m needs {need:.0%}", flush=True)
+        if b > need:
+            return
+        self._bat_rtl = True
+        print(f"  🔋 [S29f] battery {b:.0%} <= {need:.0%} needed to get home: dropping the goal, RETURNING HOME", flush=True)
+        ps = PoseStamped()
+        ps.pose.position.x, ps.pose.position.y = float(home[0]), float(home[1])
+        self._set_state('READY')                     # goal_cb only takes goals when READY (S29f3: was a bare name)
+        self.goal_cb(ps)
 
     RESUME = os.environ.get('AHPPA_RESUME', '0') == '1'                          # AHPPA-S19b
     RESUME_OK_S = float(os.environ.get('AHPPA_RESUME_OK_S', '5'))
@@ -1659,7 +1982,33 @@ class AutonomousNavigator(Node):
 
     # ── Navigation Phase ──────────────────────────────────────────────────────
 
+    NARROW_DOOR = os.environ.get('AHPPA_NARROW_DOOR', '1') == '1'                 # AHPPA-S30h
+    NARROW_MARGIN = float(os.environ.get('AHPPA_NARROW_MARGIN', '0.45'))
+    NARROW_DOOR_LEAD = float(os.environ.get('AHPPA_NARROW_DOOR_LEAD', '0.15'))
+
     def _plan_layers(self, planner, sx, sy, sl, gx, gy, gl):
+        """AHPPA-S30h wrapper: if no path at the normal margin, try once with NARROW_MARGIN."""
+        path = self._plan_layers0(planner, sx, sy, sl, gx, gy, gl)
+        if path is not None or not self.NARROW_DOOR or self.SAFETY_MARGIN <= self.NARROW_MARGIN:
+            self._s30h_narrow = False if path is not None else getattr(self, '_s30h_narrow', False)
+            return path
+        try:
+            p2 = MultiLayerPlanner(self._grid_for_goal(), self.octomap_3d,
+                                   safety_margin=self.NARROW_MARGIN, unknown_penalty=50.0)
+            if hasattr(planner, '_relief_start'):
+                p2._relief_start = planner._relief_start
+            path = self._plan_layers0(p2, sx, sy, sl, gx, gy, gl)
+        except Exception as e:
+            print(f"   [S30h] narrow-margin planning failed: {e}")
+            path = None
+        if path is not None:
+            self._s30h_narrow = True
+            _ahppa is not None and _ahppa.STATS.__setitem__('narrow', _ahppa.STATS.get('narrow', 0) + 1)
+            print(f"  🚪 [S30h] no path at {self.SAFETY_MARGIN:.2f} m margin: a narrow passage fits at "
+                  f"{self.NARROW_MARGIN:.2f} m - flying it slowly (lead {self.NARROW_DOOR_LEAD:.2f} m near walls)", flush=True)
+        return path
+
+    def _plan_layers0(self, planner, sx, sy, sl, gx, gy, gl):
         """Plan, doing any change of floor as a vertical leg in a clear column.
 
         Climbing: rise at the start, then fly level at the goal altitude.
@@ -2004,6 +2353,40 @@ class AutonomousNavigator(Node):
         return m
 
     # AHPPA-S28: people-aware layer (see stage28_code/patch_s28.py and ahppa/people.py)
+    PEOPLE_DET = os.environ.get('AHPPA_PEOPLE_DET', 'sim')                  # AHPPA-S30d: sim | depth
+
+    def _s30d_cb(self, msg):
+        """AHPPA-S30d: keep the latest depth cloud in the estimate frame (at most 5 Hz)."""
+        if self.gz_pos is None or not hasattr(self, 'yaw_enu'):
+            return
+        now = self._now()
+        if now - self._dp_t < 0.2:
+            return
+        P = self.octomap_3d._parse_pc2(msg)
+        if P is None or len(P) == 0:
+            return
+        c, s_ = math.cos(self.yaw_enu), math.sin(self.yaw_enu)
+        X = self.gz_pos[0] + c * P[:, 0] - s_ * P[:, 1]
+        Y = self.gz_pos[1] + s_ * P[:, 0] + c * P[:, 1]
+        Z = self.gz_pos[2] + P[:, 2]
+        W = np.stack([X, Y, Z], 1)
+        W = W[np.hypot(P[:, 0], P[:, 1]) < self._dp.RANGE]
+        fz = self._dp.floor_of(float(self.gz_pos[2]), self._dp_floors)
+        objs = self._dp_trk.step(now, self._dp.blobs(W, fz))
+        self._dp_t = now
+        try:
+            import json as _js
+            with open('/tmp/ahppa_det.json.tmp', 'w') as f:
+                _js.dump({'objs': objs}, f)
+            os.replace('/tmp/ahppa_det.json.tmp', '/tmp/ahppa_det.json')
+        except OSError:
+            pass
+        if self._dp_log is not None:
+            for o in objs:
+                self._dp_log.write(f"{now:.2f},{o[0]},{o[1]},{o[2]:.2f},{o[3]:.2f},{o[4]:.2f},{o[5]:.2f},{o[6]:.2f},"
+                                   f"{self.gz_pos[0]:.2f},{self.gz_pos[1]:.2f},{self.gz_pos[2]:.2f}\n")
+            self._dp_log.flush()
+
     PEOPLE_ON = os.environ.get('AHPPA_PEOPLE', '0') == '1'
     PEOPLE_VETO_M = float(os.environ.get('AHPPA_PEOPLE_VETO_M', '1.6'))
     PEOPLE_YIELD = os.environ.get('AHPPA_PEOPLE_YIELD', '1') == '1'
@@ -2016,13 +2399,35 @@ class AutonomousNavigator(Node):
             import people as _pp
         except ImportError:
             from ahppa import people as _pp
+        if self.PEOPLE_DET == 'depth':                                        # AHPPA-S30d
+            _pp.FILE, _pp.P_DET, _pp.NOISE, _pp.RELATIVE = '/tmp/ahppa_det.json', 1.0, 0.0, False
+            try:
+                os.remove('/tmp/ahppa_det.json')                              # no detections from a previous flight
+            except OSError:
+                pass
+            try:
+                import depth_people as _dp
+            except ImportError:
+                from ahppa import depth_people as _dp
+            self._dp, self._dp_trk, self._dp_pts, self._dp_t = _dp, _dp.MovingTracker(), None, -1e9
+            self._dp_floors = [float(v) for v in os.environ.get('AHPPA_FLOORS', '0').split(',')]
+            self._dp_log = None
+            if os.environ.get('AHPPA_LOG_DIR'):
+                try:
+                    self._dp_log = open(os.path.join(os.environ['AHPPA_LOG_DIR'], 'people_det.csv'), 'w')
+                    self._dp_log.write('t,name,kind,x,y,z0,r,h,drone_x,drone_y,drone_z\n')
+                except OSError:
+                    self._dp_log = None
+            self.create_subscription(PointCloud2, os.environ.get('AHPPA_PEOPLE_DET_TOPIC', '/fused_points'),
+                                     self._s30d_cb, 10)
+            print('  👁 [S30d] people layer fed by the depth-camera person detector', flush=True)
         self._ppl = _pp.Tracker(int(os.environ.get('AHPPA_SEED', '0')))
         self._ppl_yield, self._ppl_cool, self._ppl_chk, self._ppl_log, self._ppl_rp = None, -1e9, -1e9, -1e9, -1e9
         self._ppl_wait = None                                    # AHPPA-S28s
         self._ppl_local = []
         nav, orig = self, _ahppa.report_stuck
 
-        def veto(x, y, hx, hy, source='fast'):
+        def veto(x, y, hx, hy, source='fast', **kw):                     # AHPPA-S30a2: pass doubt= through
             z = float(nav.gz_pos[2]) if nav.gz_pos is not None else 0.0
             nb = nav._ppl.near(x, y, z, nav.PEOPLE_VETO_M)
             if nb:
@@ -2031,7 +2436,7 @@ class AutonomousNavigator(Node):
                       f"{math.hypot(t['x'] - x, t['y'] - y):.2f} m away - no wall ({source})")
                 _ahppa.STATS['people_veto'] = _ahppa.STATS.get('people_veto', 0) + 1
                 return False
-            return orig(x, y, hx, hy, source=source)
+            return orig(x, y, hx, hy, source=source, **kw)
         _ahppa.report_stuck = veto
 
         oc = self.octomap_3d
@@ -2040,7 +2445,7 @@ class AutonomousNavigator(Node):
         def clear(x, y, z0, z1, xy_radius=0.3):
             if occ(x, y, z0, z1, xy_radius=xy_radius):
                 return True
-            for (_, px, py, pz, h) in nav._ppl_local:          # voxels a person left behind
+            for (_, px, py, pz, h) in (q[:5] for q in nav._ppl_local):   # voxels a person left behind (AHPPA-S29e2)
                 if z1 >= pz - 0.3 and z0 <= pz + h + 0.3 and math.hypot(px - x, py - y) < 0.45 + xy_radius:
                     return True
             return False
@@ -2073,8 +2478,113 @@ class AutonomousNavigator(Node):
     PEOPLE_WAIT = os.environ.get('AHPPA_PEOPLE_WAIT', '1') == '1'          # AHPPA-S28s
     PEOPLE_WAIT_R = float(os.environ.get('AHPPA_PEOPLE_WAIT_R', '4.0'))
     PEOPLE_GAP_S = float(os.environ.get('AHPPA_PEOPLE_GAP_S', '0.6'))
-    PEOPLE_LANE_R = float(os.environ.get('AHPPA_PEOPLE_LANE_R', '1.0'))       # AHPPA-S28t
+    PEOPLE_LANE_R = float(os.environ.get('AHPPA_PEOPLE_LANE_R', '1.4'))       # AHPPA-S28t
     PEOPLE_WAIT_MAX = float(os.environ.get('AHPPA_PEOPLE_WAIT_MAX', '25'))
+
+    RETREAT = os.environ.get('AHPPA_RETREAT', '1') == '1'                  # AHPPA-S30b
+    RETREAT_R = float(os.environ.get('AHPPA_RETREAT_R', '2.2'))
+    ALT_ROUTE = os.environ.get('AHPPA_ALT_ROUTE', '1') == '1'
+    ALT_AFTER_S = float(os.environ.get('AHPPA_ALT_AFTER_S', '30'))
+    ALT_TTL_S = float(os.environ.get('AHPPA_ALT_TTL_S', '120'))
+
+    def _s30b_alt(self, now, name, dt):
+        """AHPPA-S30b: add dt s of waiting for `name`; past ALT_AFTER_S, block that person's lane and replan."""
+        if not self.ALT_ROUTE or not name:
+            return False
+        w = self.__dict__.setdefault('_s30b_wait', {})
+        w[name] = w.get(name, 0.0) + dt
+        if w[name] < self.ALT_AFTER_S or any(q['name'] == name and q['until'] > _ahppa.CLOCK() for q in _ahppa.LANES):
+            return False
+        try:
+            import crossing as _cx
+        except ImportError:
+            from ahppa import crossing as _cx
+        smp = [(p[0], p[1], p[2]) for p in getattr(self._ppl, 'hist', [])
+               if len(p) > 5 and p[5] == name and now - p[0] < 60.0]
+        m = _cx.lane_model(smp)
+        tr = next((t for t in _ahppa.PEOPLE if t['name'] == name), None)
+        if m is None or tr is None:
+            return False
+        e0 = (m['cx'] + m['ux'] * m['s0'], m['cy'] + m['uy'] * m['s0'])
+        e1 = (m['cx'] + m['ux'] * m['s1'], m['cy'] + m['uy'] * m['s1'])
+        _ahppa.LANES.append(dict(x0=e0[0], y0=e0[1], x1=e1[0], y1=e1[1], r=tr['r'] + 0.3, z0=tr['z0'], h=tr['h'],
+                                 until=_ahppa.CLOCK() + self.ALT_TTL_S, name=name))
+        w[name] = 0.0
+        _ahppa.STATS['people_alt'] = _ahppa.STATS.get('people_alt', 0) + 1
+        print(f"  🔀 [S30b] waited {self.ALT_AFTER_S:.0f} s for {name}: blocking its {m['s1'] - m['s0']:.1f} m lane "
+              f"for {self.ALT_TTL_S:.0f} s and looking for another route or floor", flush=True)
+        self._ppl_wait, self._ppl_rp, self._ppl_wend = None, now, now
+        self._replan()
+        return True
+
+    CROSS = os.environ.get('AHPPA_CROSS', '1') == '1'                     # AHPPA-S29e
+    CROSS_V = float(os.environ.get('AHPPA_CROSS_V', '0.8'))
+    CROSS_STEP = float(os.environ.get('AHPPA_CROSS_STEP', '1.0'))
+
+    def _s29e_gate(self, now, t):
+        """AHPPA-S29e: start a dash if the pacing person t leaves the crossing clear long enough."""
+        try:
+            import crossing as _cx
+        except ImportError:
+            from ahppa import crossing as _cx
+        x, y = float(self.gz_pos[0]), float(self.gz_pos[1])
+        smp = [(p[0], p[1], p[2]) for p in getattr(self._ppl, 'hist', [])
+               if len(p) > 5 and p[5] == t['name'] and now - p[0] < 40.0]
+        m = _cx.lane_model(smp)
+        if m is None:
+            return False
+        path = [(x, y)] + [(w[0], w[1]) for w in self.waypoints[self.wp_idx:self.wp_idx + 80]]
+        cl = t['r'] + 0.44 + 0.3
+        cr = _cx.crossing(m, path, cl)
+        if cr is None:
+            return False
+        s, _ = _cx.to_lane(m, t['x'], t['y'])
+        vs = t['vx'] * m['ux'] + t['vy'] * m['uy']
+        sgn = 1 if vs > 0.15 else (-1 if vs < -0.15 else 0)
+        T = cr['d_exit'] / self.CROSS_V + 1.0
+        ok = _cx.window_ok(m, s, sgn, cr, T, t['r'] + 0.44 + 0.25, paused=0.5 if sgn == 0 else 0.0)
+        if now - getattr(self, '_cx_log', -1e9) >= 5.0 or ok:
+            self._cx_log = now
+            print(f"  🚦 [S29e] {t['name']} paces a {m['s1'] - m['s0']:.1f} m lane at {m['v']:.2f} m/s; crossing "
+                  f"{cr['d_exit']:.1f} m needs {T:.1f} s: {'window open - dashing' if ok else 'not yet'}", flush=True)
+        if not ok:
+            return False
+        self._dash = dict(t0=now, until=now + T + 3.0, ex=cr['x_exit'], ey=cr['y_exit'],
+                          i_end=min(len(self.waypoints) - 1, self.wp_idx + cr['i_exit']), nz=float(self.px4_pos[2]))
+        self._ppl_wait = None
+        _ahppa.STATS['people_dash'] = _ahppa.STATS.get('people_dash', 0) + 1
+        return self._s29e_dash_tick(now)
+
+    def _s29e_dash_tick(self, now):
+        d = self._dash
+        x, y, z = (float(v) for v in self.gz_pos[:3])
+        if now > d['until'] or math.hypot(d['ex'] - x, d['ey'] - y) < 0.35:
+            print(f"  🏁 [S29e] dash {'done' if now <= d['until'] else 'timed out'} after {now - d['t0']:.1f} s - replanning", flush=True)
+            self._dash, self._ppl_wend, self._ppl_rp = None, now, now
+            self._replan()
+            return True
+        tgt = None
+        pts = [(w[0], w[1]) for w in self.waypoints[self.wp_idx:d['i_end'] + 1]] + [(d['ex'], d['ey'])]
+        for qx, qy in pts:                                  # furthest point in line of sight, within CROSS_STEP
+            L = math.hypot(qx - x, qy - y)
+            if L < 0.05:
+                continue
+            f = min(1.0, self.CROSS_STEP / L)
+            cx, cy = x + (qx - x) * f, y + (qy - y) * f
+            n = max(1, int(math.hypot(cx - x, cy - y) / 0.25))
+            if all(self.octomap_3d.is_column_clear(x + (cx - x) * k / n, y + (cy - y) * k / n, z - 0.4, z + 0.4, xy_radius=0.45)
+                   for k in range(1, n + 1)):
+                tgt = (cx, cy)
+                if f < 1.0:
+                    break
+            elif tgt is not None:
+                break
+        if tgt is None:
+            tgt = pts[0]
+        dx, dy = tgt[0] - x, tgt[1] - y
+        self._send_position(float(self.px4_pos[0]) + dy, float(self.px4_pos[1]) + dx, d['nz'],
+                            yaw=math.atan2(dx, dy) if math.hypot(dx, dy) > 0.2 else self.current_yaw)
+        return True
 
     def _s28t_off_lane(self, now):
         """AHPPA-S28t: where to hold. A person who paces (e.g. across a doorway) walks the same lane again, so
@@ -2082,14 +2592,14 @@ class AutonomousNavigator(Node):
         leaves PEOPLE_LANE_R to every recent footprint on this storey, through mapped-free space."""
         x, y, z = (float(v) for v in self.gz_pos[:3])
         pts = [(p[1], p[2]) for p in getattr(self._ppl, 'hist', [])
-               if now - p[0] < 40.0 and p[3] - 0.2 <= z < p[3] + 3.0 and math.hypot(p[1] - x, p[2] - y) < 4.0]
-        R = self.PEOPLE_LANE_R
+               if now - p[0] < 40.0 and p[3] - 0.2 <= z < p[3] + 3.0 and math.hypot(p[1] - x, p[2] - y) < 6.0]
+        R = self.RETREAT_R if self.RETREAT else self.PEOPLE_LANE_R          # AHPPA-S30b
         def clear_of(qx, qy):
             return min((math.hypot(qx - px, qy - py) for px, py in pts), default=99.0)
         if not pts or clear_of(x, y) >= R:
             return 0.0, 0.0
         best, bd = None, -1.0
-        for dist in (0.4, 0.8, 1.2, 1.6):
+        for dist in ((0.4, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0) if self.RETREAT else (0.4, 0.8, 1.2, 1.6)):   # AHPPA-S30b
             for k in range(16):
                 a = k * math.pi / 8.0
                 ux, uy = math.cos(a), math.sin(a)
@@ -2176,6 +2686,7 @@ class AutonomousNavigator(Node):
                     continue
                 ax, ay = go
                 self._ppl_wait = None                              # AHPPA-S28s
+                self._dash = None                                  # AHPPA-S29e
                 self._ppl_yield = dict(until=now + 1.5, nx=float(self.px4_pos[0]) + ay * step,
                                        ny=float(self.px4_pos[1]) + ax * step, nz=float(self.px4_pos[2]))
                 _ahppa.STATS['people_yield'] = _ahppa.STATS.get('people_yield', 0) + 1
@@ -2183,13 +2694,21 @@ class AutonomousNavigator(Node):
                       f"stepping {step:.1f} m to ({x + ax * step:.2f}, {y + ay * step:.2f})")
                 self._send_position(self._ppl_yield['nx'], self._ppl_yield['ny'], self._ppl_yield['nz'], yaw=self.current_yaw)
                 return True
+        if getattr(self, '_dash', None) is not None:              # AHPPA-S29e: dash across the lane
+            if self._s29e_dash_tick(now):
+                return True
         wt = self._ppl_wait                                        # AHPPA-S28s: hold for a gap
         if wt is not None:
             blk = self._people_on_path(tr, z) if (tr and self.waypoints) else None
+            if blk is not None and self.CROSS and self._s29e_gate(now, blk):   # AHPPA-S29e
+                return True
             if blk is None:
                 wt['clear'] = wt['clear'] or now
             else:
                 wt['clear'], wt['who'] = None, blk['name']
+                if self._s30b_alt(now, blk['name'], now - wt.get('tl', now)):      # AHPPA-S30b
+                    return True
+            wt['tl'] = now
             if (wt['clear'] is not None and now - wt['clear'] >= self.PEOPLE_GAP_S) or now > wt['until']:
                 self._ppl_wait, self._ppl_rp, self._ppl_wend = None, now, now
                 print(f"  ⏯  [S28s] {'gap - going' if now <= wt['until'] else 'waited too long - going anyway'}"
@@ -2275,7 +2794,15 @@ class AutonomousNavigator(Node):
             self._send_position(self.px4_pos[0], self.px4_pos[1], -self.hold_alt)
             return True
         self._exp_t = now
+        if self.EXP_GAIN:                                                        # AHPPA-S29h: retry old frontiers
+            bt = getattr(self, '_exp_bad_t', [])
+            keep = [i for i, t in enumerate(bt) if now - t < self.EXP_RETRY_S]
+            if len(keep) < len(self._exp_bad):
+                self._exp_bad = [self._exp_bad[i] for i in keep if i < len(self._exp_bad)]
+                self._exp_bad_t = [bt[i] for i in keep if i < len(self._exp_bad_t)]
         fr = FrontierExtractor.extract(self.occupancy_grid, self.gz_pos[0], self.gz_pos[1], unreachable=self._exp_bad)
+        if self.EXP_GAIN and fr:                                                 # AHPPA-S29h: rank by gain
+            fr = self._s29h_rank(fr)
         segs = _ahppa.memory_segments() if _ahppa is not None else []
         def near_wall(fx, fy):
             for x0, y0, x1, y1 in segs:
@@ -2286,6 +2813,18 @@ class AutonomousNavigator(Node):
                     return True
             return False
         fr = [f for f in fr if not near_wall(f[0], f[1])]
+        if not fr and self.EXP_GAIN:                                             # AHPPA-S29h2: small frontiers
+            _mc = FrontierExtractor.MIN_CLUSTER_SIZE
+            try:
+                FrontierExtractor.MIN_CLUSTER_SIZE = 1
+                fr = FrontierExtractor.extract(self.occupancy_grid, self.gz_pos[0], self.gz_pos[1],
+                                               unreachable=self._exp_bad[-3:])
+            finally:
+                FrontierExtractor.MIN_CLUSTER_SIZE = _mc
+            fr = [f for f in fr if not near_wall(f[0], f[1])]
+            if fr:
+                print(f"  🧭 [S29h2] no regular frontier left; {len(fr)} small one(s) found - continuing")
+                fr = self._s29h_rank(fr)
         if not fr:
             self._exp_empty += 1
             if self._exp_empty >= 5:
@@ -2296,6 +2835,11 @@ class AutonomousNavigator(Node):
         from types import SimpleNamespace as NS
         for fx, fy, score, size in fr[:5]:
             self._exp_bad.append((fx, fy))
+            if not hasattr(self, '_exp_bad_t'):
+                self._exp_bad_t = []
+            while len(self._exp_bad_t) < len(self._exp_bad) - 1:
+                self._exp_bad_t.append(now)
+            self._exp_bad_t.append(now)                                          # AHPPA-S29h
             print(f"  🧭 [explore] frontier ({fx:.2f}, {fy:.2f}), {size} cells")
             self.goal_cb(NS(pose=NS(position=NS(x=float(fx), y=float(fy), z=float(self.hold_alt)))))
             if self.state == 'NAVIGATING':
@@ -2304,6 +2848,31 @@ class AutonomousNavigator(Node):
                 return True
         self._send_position(self.px4_pos[0], self.px4_pos[1], -self.hold_alt)
         return True
+
+    EXP_GAIN = os.environ.get('AHPPA_EXPLORE_GAIN', '1') == '1'                 # AHPPA-S29h
+    EXP_GAIN_R = float(os.environ.get('AHPPA_EXPLORE_GAIN_R', '2.0'))
+    EXP_RETRY_S = float(os.environ.get('AHPPA_EXPLORE_RETRY_S', '90'))
+
+    def _s29h_rank(self, fr):
+        g = self.occupancy_grid.info
+        H, W, res = g.height, g.width, g.resolution
+        unk = (np.asarray(self.occupancy_grid.data).reshape(H, W) < 0).astype(np.int32)
+        I = np.zeros((H + 1, W + 1), np.int64)
+        I[1:, 1:] = unk.cumsum(0).cumsum(1)
+        k = max(1, int(self.EXP_GAIN_R / res))
+        x0, y0 = float(self.gz_pos[0]), float(self.gz_pos[1])
+        out = []
+        for f in fr:
+            c = int((f[0] - g.origin.position.x) / res); r = int((f[1] - g.origin.position.y) / res)
+            r0, r1, c0, c1 = max(0, r - k), min(H, r + k + 1), max(0, c - k), min(W, c + k + 1)
+            gain = (I[r1, c1] - I[r0, c1] - I[r1, c0] + I[r0, c0]) * res * res
+            u = gain / (1.0 + 0.3 * math.hypot(f[0] - x0, f[1] - y0))
+            out.append((u, gain, f))
+        out.sort(key=lambda t: -t[0])
+        if out:
+            u, gain, f = out[0]
+            print(f"  🧭 [S29h] best frontier ({f[0]:.2f}, {f[1]:.2f}): {gain:.1f} m2 unknown within {self.EXP_GAIN_R:.1f} m")
+        return [t[2] for t in out]
 
     def _exp_finish(self, why):
         self._exp_done = True
@@ -2356,6 +2925,12 @@ class AutonomousNavigator(Node):
         if a is not None:
             mem = _ahppa.MEMORY
             if len(mem) > a['n0']:
+                m = mem[-1]                                                         # AHPPA-S29n
+                if _ahppa._seg_dist(m['cx'], m['cy'], a['seg']) > 1.0:
+                    self._rp_cool, self._rp_t = {}, -1e9
+                    return self._rp_end(f"  🔁 [S29n] contact at ({m['cx']:.2f}, {m['cy']:.2f}) is "
+                                        f"{_ahppa._seg_dist(m['cx'], m['cy'], a['seg']):.1f} m from the probed wall: "
+                                        f"not evidence about it - probe abandoned, may retry")
                 return self._rp_end(f"  🔁 [reprobe] contact at the wall: kept")
             if a.get('near'):
                 if (x - a['cx']) * a['ux'] + (y - a['cy']) * a['uy'] > 0.4:
@@ -2440,9 +3015,35 @@ class AutonomousNavigator(Node):
             return True
         return False
 
+    def _s30e_cb(self, msg):
+        """AHPPA-S30e: add each new pane proposal [x0, y0, x1, y1, z0, z1] (map frame)."""
+        v = list(msg.data)
+        for i in range(0, len(v) - 5, 6):
+            x0, y0, x1, y1, z0, z1 = (float(q) for q in v[i:i + 6])
+            L = math.hypot(x1 - x0, y1 - y0)
+            if L < 0.2:
+                continue
+            c = ((x0 + x1) / 2, (y0 + y1) / 2)
+            if any(math.hypot(p['c'][0] - c[0], p['c'][1] - c[1]) < 0.5 for p in self._dv_panes):
+                continue
+            d = ((x1 - x0) / L, (y1 - y0) / L)
+            self._dv_panes.append(dict(c=c, n=(d[1], -d[0]), d=d, L=L, z0=z0, z1=z1))
+            print(f"  👁 [S30e] glass detector proposes a {L:.1f} m pane at ({c[0]:.2f}, {c[1]:.2f}) "
+                  f"[{len(self._dv_panes)} known]", flush=True)
+
     def _dv_init(self):
         self._dv_panes, self._dv_state, self._dv_t, self._dv_active = [], {}, -1e9, None
         if not self.DV or _ahppa is None:
+            return
+        if os.environ.get('AHPPA_DV_SOURCE', 'world') == 'topic':                   # AHPPA-S30e
+            from std_msgs.msg import Float32MultiArray as _F32A
+            self.create_subscription(_F32A, os.environ.get('AHPPA_DV_TOPIC', '/ahppa/glass_proposals'),
+                                     self._s30e_cb, 10)
+            self._dv_rng = np.random.default_rng(int(os.environ.get('AHPPA_SEED', '0')) + 151)
+            self._dv_blind = set()
+            _ahppa.DV_ON_CONFIRM = self._dv_confirm
+            print("  👁 [S30e] detect-then-verify fed by an external glass detector on "
+                  f"{os.environ.get('AHPPA_DV_TOPIC', '/ahppa/glass_proposals')}", flush=True)
             return
         try:
             from s2_dataset import world_shapes
@@ -2685,7 +3286,43 @@ class AutonomousNavigator(Node):
         if d is not None:
             print(f"  🛡️ [v3] stop explained by a MAPPED obstacle {d:.2f} m ahead — no barrier ({source})")
             return False
-        return _ahppa.report_stuck(self.gz_pos[0], self.gz_pos[1], *h, source=source)
+        doubt = source == 'fast' and self._s30a_doubt()
+        return _ahppa.report_stuck(self.gz_pos[0], self.gz_pos[1], *h, source=source, doubt=doubt)
+
+    DOUBT_TILT = float(os.environ.get('AHPPA_DOUBT_TILT', '3.75'))                 # AHPPA-S30a
+    DOUBT_DECEL = float(os.environ.get('AHPPA_DOUBT_DECEL', '1.09'))
+    DOUBT_VEND = float(os.environ.get('AHPPA_DOUBT_VEND', '0.07'))
+
+    def _s30a_doubt(self):
+        """AHPPA-S30a: True when the last 1.5 s show no sign of an impact: low tilt, no sharp deceleration,
+        and the drone still creeping (a stall or a stop for something, not a hit)."""
+        H = list(getattr(self, '_tilt_hist', []))          # (t, tilt, x, y, z), last IMPACT_HIST_S = 1.5 s
+        if len(H) < 6:
+            return False
+        tilt = max(h[1] for h in H)
+        sp = []                                                          # AHPPA-S30a3: 0.2 s baseline
+        j = 0
+        for i in range(len(H)):
+            while j < len(H) and H[j][0] - H[i][0] < 0.2:
+                j += 1
+            if j >= len(H):
+                break
+            sp.append((H[i][0], math.hypot(H[j][2] - H[i][2], H[j][3] - H[i][3]) / (H[j][0] - H[i][0])))
+        if len(sp) < 4:
+            return False
+        tN = H[-1][0]
+        end = [v for t, v in sp if t >= tN - 0.3] or [sp[-1][1]]
+        vend = sum(end) / len(end)
+        dec = 0.0
+        for i, (ti, vi) in enumerate(sp):
+            for tj, vj in sp[i + 1:]:
+                if tj - ti > 0.3:
+                    break
+                dec = max(dec, (vi - vj) / max(tj - ti, 0.05))
+        d = tilt <= self.DOUBT_TILT and dec <= self.DOUBT_DECEL and vend > self.DOUBT_VEND
+        print(f"  🔍 [S30a] contact evidence: tilt {tilt:.1f}°, decel {dec:.2f} m/s², speed now {vend:.2f} m/s "
+              f"-> {'DOUBTFUL' if d else 'impact-like'}", flush=True)
+        return d
 
     def _fast_stuck(self):
         """AHPPA v3: True (once, then the history restarts) when the drone has
@@ -2769,6 +3406,11 @@ class AutonomousNavigator(Node):
             if len(final_wp) == 3:
                 self.hold_alt = float(final_wp[2])
             print(f"  🎉 DESTINATION REACHED at z={self.gz_pos[2]:.2f} m! Set a new goal in RViz.")
+            if getattr(self, '_bat_rtl', False):                                     # AHPPA-S29f
+                b = self._bat[-1][1] if self._bat else float('nan')
+                print(f"  🔋 [S29f] home with {b:.0%} battery - LANDING", flush=True)
+                self._send_command(21)
+                self._safe_landing = True
             if self._safe is not None:
                 print(f'  🛡️  [safety] ticks cut per rule: {self._safe.counts}')
             self.waypoints = []
@@ -2826,6 +3468,16 @@ class AutonomousNavigator(Node):
 
         if self._safe is not None:  # AHPPA-S4: cap the setpoint lead
             dx_enu, dy_enu = self._safety_filter(dx_enu, dy_enu)
+        if self.NARROW_LEAD > 0:                                                 # AHPPA-S29o
+            c = self._s29o_clear()
+            n = math.hypot(dx_enu, dy_enu)
+            lead = self.NARROW_DOOR_LEAD if getattr(self, '_s30h_narrow', False) else self.NARROW_LEAD   # S30h
+            if c < self.NARROW_CLR and n > lead:
+                dx_enu, dy_enu = dx_enu * lead / n, dy_enu * lead / n
+                self._s29o_n = getattr(self, '_s29o_n', 0) + 1
+                if self._now() - getattr(self, '_s29o_t', -1e9) > 5.0:
+                    self._s29o_t = self._now()
+                    print(f'  🐢 [S29o] {c:.2f} m from a wall: slow through the tight space (lead {self.NARROW_LEAD:.2f} m)')
         if S8_SLOW and self._sonar_r is not None:  # AHPPA-S8: suspected glass ahead -> approach slowly
             vox = getattr(self.octomap_3d, 'voxel_centers', None)
             cap = _slowdown_cap((float(self.gz_pos[0]), float(self.gz_pos[1])), self.yaw_enu, self._sonar_r,

@@ -12,7 +12,7 @@ ENV = dict(os.environ, AHPPA_LOG_DIR='/tmp/ahppa_test_logs', PYTHONDONTWRITEBYTE
 
 
 @pytest.mark.parametrize('name', ['selftest.py', 'selftest_theta.py', 'selftest_portfolio.py',
-                                  'selftest_v2.py', 'selftest_v3.py'])
+                                  'selftest_v2.py', 'selftest_v3.py', 'selftest_s30.py'])
 def test_selftest(name):
     r = subprocess.run([sys.executable, name], cwd=AHPPA, env=ENV, capture_output=True, text=True,
                        timeout=600)

@@ -32,6 +32,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from tf2_msgs.msg import TFMessage
 from px4_msgs.msg import VehicleOdometry
+from std_msgs.msg import Float32MultiArray   # AHPPA-S30f
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from frames import enu_to_ned_pos, enu_flu_to_ned_frd_quat, quat_to_mat, mat_to_quat, rotz  # noqa: E402
@@ -72,6 +73,13 @@ class SimVIO(Node):
         self.pub = self.create_publisher(VehicleOdometry, '/fmu/in/vehicle_visual_odometry', qos)
         self.create_subscription(TFMessage, str(self.get_parameter('truth_topic').value), self.cb, 10)
         self.create_timer(0.005, self.flush)
+        # AHPPA-S30f: loop-closure correction (SE(2): yaw a, translation t), target and applied
+        self.lc_tgt = [0.0, 0.0, 0.0]
+        self.lc_app = [0.0, 0.0, 0.0]
+        self.lc_v = env('AHPPA_LOOP_SLEW_V', 0.10)
+        self.lc_w = math.radians(env('AHPPA_LOOP_SLEW_W', 1.0))
+        self.lc_t = None
+        self.create_subscription(Float32MultiArray, '/ahppa/loop_correction', self.lc_cb, 10)
         d = os.environ.get('AHPPA_LOG_DIR', '')
         self.csv = open(os.path.join(d, 'vio.csv'), 'w', buffering=1) if d else None
         if self.csv:
@@ -81,6 +89,29 @@ class SimVIO(Node):
               f'rw {self.rw} m/sqrt(m), yaw rw {math.degrees(self.yaw_rw):.2f} deg/sqrt(s), '
               f'noise {self.noise} m, latency {self.lat * 1000:.0f} ms, {1 / self.period:.0f} Hz, '
               f'dropouts {self.drop_pm}/min\n')
+
+    def lc_cb(self, msg):
+        """AHPPA-S30f: compose an increment (rotate dyaw about (px, py), then shift (dx, dy)) into the target."""
+        if len(msg.data) < 5:
+            return
+        da, dx, dy, px, py = (float(v) for v in msg.data[:5])
+        a0, tx, ty = self.lc_tgt
+        c, s_ = math.cos(da), math.sin(da)
+        rx, ry = tx - px, ty - py
+        self.lc_tgt = [a0 + da, c * rx - s_ * ry + px + dx, s_ * rx + c * ry + py + dy]
+        print(f'  [vio] loop correction {math.degrees(da):+.2f} deg, ({dx:+.2f}, {dy:+.2f}) m -> total '
+              f'{math.degrees(self.lc_tgt[0]):+.2f} deg, ({self.lc_tgt[1]:+.2f}, {self.lc_tgt[2]:+.2f}) m', flush=True)
+
+    def lc_step(self, now):
+        """Move the applied correction towards the target at the slew limits."""
+        dt = 0.0 if self.lc_t is None else max(0.0, min(0.2, now - self.lc_t))
+        self.lc_t = now
+        ga, gx, gy = self.lc_tgt
+        a, x, y = self.lc_app
+        da = max(-self.lc_w * dt, min(self.lc_w * dt, ga - a))
+        L = math.hypot(gx - x, gy - y)
+        f = 1.0 if L <= self.lc_v * dt or L < 1e-9 else self.lc_v * dt / L
+        self.lc_app = [a + da, x + (gx - x) * f, y + (gy - y) * f]
 
     def cb(self, msg):
         tr = None
@@ -116,6 +147,12 @@ class SimVIO(Node):
         est = Ry @ (self.scale * (p - self.p0)) + self.drift + self.rng.normal(0, self.noise, 3)
         q_est = mat_to_quat(Ry @ quat_to_mat(qt))
         v_est = Ry @ vel + self.rng.normal(0, 0.03, 3)
+        self.lc_step(now)                                                   # AHPPA-S30f
+        if any(abs(v) > 1e-9 for v in self.lc_app):
+            Rc = rotz(self.lc_app[0])
+            est = Rc @ est + np.array([self.lc_app[1], self.lc_app[2], 0.0])
+            q_est = mat_to_quat(Rc @ quat_to_mat(q_est))
+            v_est = Rc @ v_est
         # dropouts
         if self.drop_pm > 0 and now >= self.drop_until and self.rng.random() < self.drop_pm / 60.0 * dt:
             self.drop_until = now + self.rng.uniform(0.5, 1.5)
@@ -128,7 +165,7 @@ class SimVIO(Node):
             dropped = True
         if self.csv:
             self.csv.write(f'{now:.3f},{p[0] - self.p0[0]:.3f},{p[1] - self.p0[1]:.3f},{p[2] - self.p0[2]:.3f},'
-                           f'{est[0]:.3f},{est[1]:.3f},{est[2]:.3f},{math.degrees(self.yaw_err):.3f},{int(dropped)}\n')
+                           f'{est[0]:.3f},{est[1]:.3f},{est[2]:.3f},{math.degrees(self.yaw_err + self.lc_app[0]):.3f},{int(dropped)}\n')
         if dropped:
             return
         m = VehicleOdometry()

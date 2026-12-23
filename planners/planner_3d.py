@@ -56,9 +56,15 @@ Z_LAYERS = [1.2, 1.8, 2.4,        # ground floor  (clear 0.00-2.80 m)
             2.9,                   # slab test layer
             3.6, 4.2, 4.8, 5.4]    # first floor   (3.00 m up to the roof)
 if os.environ.get('AHPPA_ZLAYERS'):                                 # AHPPA-S27: e.g. three floors
-    Z_LAYERS = [float(v) for v in os.environ['AHPPA_ZLAYERS'].split(',')]
+    Z_LAYERS = [float(v) for v in os.environ["AHPPA_ZLAYERS"].replace(":", ",").split(",")]
+VOXEL = os.environ.get('AHPPA_VOXEL', '0') == '1'                     # AHPPA-S30c
+VOXEL_DZ = float(os.environ.get('AHPPA_VOXEL_DZ', '0.3'))
+VZ_COST = float(os.environ.get('AHPPA_VZ_COST', '1.5'))
+if VOXEL and not os.environ.get('AHPPA_ZLAYERS'):
+    _ceil = float(os.environ.get('AHPPA_CEIL', '2.8'))
+    Z_LAYERS = [round(0.6 + VOXEL_DZ * k, 3) for k in range(int((_ceil - 0.45 - 0.6) / VOXEL_DZ + 1e-6) + 1)]
 DRONE_CLEARANCE = 0.3             # metres above and below drone center
-DEFAULT_LAYER = 1                 # index into Z_LAYERS (1.8m)
+DEFAULT_LAYER = min(range(len(Z_LAYERS)), key=lambda i: abs(Z_LAYERS[i] - 1.8)) if VOXEL else 1   # S30c
 
 
 def layer_for_z(z):
@@ -335,6 +341,31 @@ class MultiLayerPlanner:
                         h += ALTITUDE_CHANGE_COST * abs(nl - goal_layer)
                     heapq.heappush(open_set, (ng + h, nxt))
                     came_from[nxt] = cur
+
+            if VOXEL:                                                     # AHPPA-S30c: climb while moving
+                for dl in (-1, 1):
+                    nl = cl + dl
+                    if nl < 0 or nl >= self.num_layers:
+                        continue
+                    dzc = abs(Z_LAYERS[nl] - Z_LAYERS[cl]) / self.resolution * VZ_COST
+                    for dr, dc in h_dirs:
+                        nr, nc = cr + dr, cc + dc
+                        # both the cell above/below here and the target must be free, on both layers
+                        if not (self.is_free(nr, nc, nl) and self.is_free(nr, nc, cl) and self.is_free(cr, cc, nl)):
+                            continue
+                        if dr and dc and not (self.is_free(cr + dr, cc, cl) and self.is_free(cr, cc + dc, cl)):
+                            continue
+                        penalty = self.unknown_penalty if self.raw[nr, nc] == -1 else 0.0
+                        hs = DIAGONAL_COST if (dr and dc) else 1.0
+                        ng = g[cur] + math.sqrt(hs * hs + dzc * dzc) + penalty
+                        nxt = (nr, nc, nl)
+                        if nxt not in g or ng < g[nxt]:
+                            g[nxt] = ng
+                            h = math.hypot(goal_rc[0] - nr, goal_rc[1] - nc)
+                            if goal_layer is not None:
+                                h += ALTITUDE_CHANGE_COST * abs(nl - goal_layer)
+                            heapq.heappush(open_set, (ng + h, nxt))
+                            came_from[nxt] = cur
 
         if goal_found is None:
             print("  ❌ No 2.5D path found!")

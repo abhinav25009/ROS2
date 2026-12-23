@@ -1,0 +1,92 @@
+<?xml version="1.0" ?>
+<!--
+  building_narrow: Building with a 1.4 m door (x=3, y 5.0..6.4), a 1.2 m doorway (y=2, x 9.2..10.4) and a glass door (x=3, y -0.6..1.8).
+-->
+<sdf version="1.9">
+  <world name="building_narrow_vio">
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <plugin name="gz::sim::systems::Physics" filename="gz-sim-physics-system"/>
+    <plugin name="gz::sim::systems::UserCommands" filename="gz-sim-user-commands-system"/>
+    <plugin name="gz::sim::systems::SceneBroadcaster" filename="gz-sim-scene-broadcaster-system"/>
+    <plugin name="gz::sim::systems::Contact" filename="gz-sim-contact-system"/>
+    <plugin name="gz::sim::systems::Imu" filename="gz-sim-imu-system"/>
+    <plugin name="gz::sim::systems::Magnetometer" filename="gz-sim-magnetometer-system"/>
+    <plugin name="gz::sim::systems::NavSat" filename="gz-sim-navsat-system"/>
+    <plugin name="gz::sim::systems::AirPressure" filename="gz-sim-air-pressure-system"/>
+    <plugin name="gz::sim::systems::ApplyLinkWrench" filename="gz-sim-apply-link-wrench-system"/>
+    <plugin name="gz::sim::systems::Sensors" filename="gz-sim-sensors-system">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <gui fullscreen="false"/>
+
+    <light type="directional" name="sun">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>488</elevation>
+    </spherical_coordinates>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>
+          <surface><friction><ode><mu>100</mu><mu2>50</mu2></ode></friction></surface>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/floor.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="room">
+      <static>true</static>
+      <link name="link">
+        <collision name="c_south"><pose>4 -2.9 1.4 0 0 0</pose><geometry><box><size>14 0.2 2.8</size></box></geometry></collision>
+        <visual name="v_south"><pose>4 -2.9 1.4 0 0 0</pose><geometry><box><size>14 0.2 2.8</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+        <collision name="c_north"><pose>4 6.9 1.4 0 0 0</pose><geometry><box><size>14 0.2 2.8</size></box></geometry></collision>
+        <visual name="v_north"><pose>4 6.9 1.4 0 0 0</pose><geometry><box><size>14 0.2 2.8</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+        <collision name="c_west"><pose>-2.9 2 1.4 0 0 0</pose><geometry><box><size>0.2 10 2.8</size></box></geometry></collision>
+        <visual name="v_west"><pose>-2.9 2 1.4 0 0 0</pose><geometry><box><size>0.2 10 2.8</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+        <collision name="c_east"><pose>10.9 2 1.4 0 0 0</pose><geometry><box><size>0.2 10 2.8</size></box></geometry></collision>
+        <visual name="v_east"><pose>10.9 2 1.4 0 0 0</pose><geometry><box><size>0.2 10 2.8</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+        <collision name="c_ceiling"><pose>4 2 2.9 0 0 0</pose><geometry><box><size>14 10 0.2</size></box></geometry></collision>
+        <visual name="v_ceiling"><pose>4 2 2.9 0 0 0</pose><geometry><box><size>14 10 0.2</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/ceiling.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+      </link>
+    </model>
+
+    <model name="walls">
+      <static>true</static>
+      <link name="link">
+        <collision name="c_w1_0"><pose>3.0 -1.7 1.4 0 0 0</pose><geometry><box><size>0.2 2.1999999999999997 2.8</size></box></geometry></collision><visual name="v_w1_0"><pose>3.0 -1.7 1.4 0 0 0</pose><geometry><box><size>0.2 2.1999999999999997 2.8</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_w1_1"><pose>3.0 3.4 1.4 0 0 0</pose><geometry><box><size>0.2 3.2 2.8</size></box></geometry></collision><visual name="v_w1_1"><pose>3.0 3.4 1.4 0 0 0</pose><geometry><box><size>0.2 3.2 2.8</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_w1_2"><pose>3.0 6.6 1.4 0 0 0</pose><geometry><box><size>0.2 0.39999999999999947 2.8</size></box></geometry></collision><visual name="v_w1_2"><pose>3.0 6.6 1.4 0 0 0</pose><geometry><box><size>0.2 0.39999999999999947 2.8</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_w2_0"><pose>6.1499999999999995 2.0 1.4 0 0 0</pose><geometry><box><size>6.1 0.2 2.8</size></box></geometry></collision><visual name="v_w2_0"><pose>6.1499999999999995 2.0 1.4 0 0 0</pose><geometry><box><size>6.1 0.2 2.8</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_w2_1"><pose>10.600000000000001 2.0 1.4 0 0 0</pose><geometry><box><size>0.40000000000000036 0.2 2.8</size></box></geometry></collision><visual name="v_w2_1"><pose>10.600000000000001 2.0 1.4 0 0 0</pose><geometry><box><size>0.40000000000000036 0.2 2.8</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_box1"><pose>0.8 -2.0 0.5 0 0 0</pose><geometry><box><size>0.8 0.8 1.0</size></box></geometry></collision><visual name="v_box1"><pose>0.8 -2.0 0.5 0 0 0</pose><geometry><box><size>0.8 0.8 1.0</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual><collision name="c_pillar1"><pose>8.6 5.6 1.4 0 0 0</pose><geometry><cylinder><radius>0.2</radius><length>2.8</length></cylinder></geometry></collision><visual name="v_pillar1"><pose>8.6 5.6 1.4 0 0 0</pose><geometry><cylinder><radius>0.2</radius><length>2.8</length></cylinder></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+      </link>
+    </model>
+    <model name="glass_pane">
+      <static>true</static>
+      <link name="link">
+        <collision name="c_door"><pose>3.0 0.6 1.4 0 0 0</pose><geometry><box><size>0.05 2.4 2.8</size></box></geometry></collision><visual name="v_door_mark"><pose>3.0 0.6 0.002 0 0 0</pose><geometry><box><size>0.06 2.4 0.004</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.1 0.1 0.1 1</specular><pbr><metal><albedo_map>/home/abhinav2129/Indoor-Drone-Navigation/worlds/vio_textures/wall.jpg</albedo_map><roughness>0.9</roughness><metalness>0</metalness></metal></pbr></material></visual>
+      </link>
+    </model>
+  </world>
+</sdf>

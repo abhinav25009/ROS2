@@ -87,7 +87,7 @@ class Tracker:
                     lh = self._last_hist.get(name)
                     if lh is None or math.hypot(ox - lh[0], oy - lh[1]) > 0.15:
                         self._last_hist[name] = (ox, oy)
-                        self.hist.append((now, mx, my, oz, h))
+                        self.hist.append((now, mx, my, oz, h, name))          # AHPPA-S29e: + name
                     self.n_det += 1
         self.tracks = {k: v for k, v in self.tracks.items() if now - v['t'] <= KEEP_S}
         if self.hist and now - self.hist[0][0] > HIST_S:

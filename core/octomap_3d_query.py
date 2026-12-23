@@ -64,6 +64,13 @@ class OctoMap3DQuery:
         self._mem_hits = np.empty(0, np.int32)
         self._mem_last = np.empty(0, np.float64)
         self.remembered_only = 0      # voxels kept only by memory (last rebuild)
+        import os as _os                                            # AHPPA-S29a
+        self.FORGET = _os.environ.get('AHPPA_FORGET', '1') == '1'
+        self.FORGET_W = float(_os.environ.get('AHPPA_FORGET_W', '0.3'))
+        self.FORGET_H = float(_os.environ.get('AHPPA_FORGET_H', '0.4'))
+        self.FORGET_ADJ = float(_os.environ.get('AHPPA_FORGET_ADJ', '0.25'))
+        self.FORGET_TINY_HITS = int(_os.environ.get('AHPPA_FORGET_TINY_HITS', '4'))   # AHPPA-S29a3
+        self.forgotten_total, self.forget_events, self._forgot_blobs = 0, 0, 0
 
     # ── Data Ingestion ────────────────────────────────────────────────────
 
@@ -146,10 +153,70 @@ class OctoMap3DQuery:
         alive = (t - last) <= self.MEMORY_TTL
         self._mem_codes, self._mem_hits, self._mem_last = allc[alive], hits[alive], last[alive]
         keep = self._mem_codes[(self._mem_hits >= self.MEMORY_MIN_HITS)]
+        if self.FORGET:                                             # AHPPA-S29a
+            _rem = np.setdiff1d(keep, cur, assume_unique=True)
+            _ix = np.searchsorted(self._mem_codes, _rem)                    # AHPPA-S29a3: hits per key
+            _hk = dict(zip(map(tuple, self._decode(_rem).tolist()), self._mem_hits[_ix].tolist()))
+            gone = self._solid_gone(_rem, cur, _hk)
+            if len(gone):
+                m = ~np.isin(self._mem_codes, gone)
+                self._mem_codes, self._mem_hits, self._mem_last = self._mem_codes[m], self._mem_hits[m], self._mem_last[m]
+                keep = self._mem_codes[(self._mem_hits >= self.MEMORY_MIN_HITS)]
+                self.forgotten_total += len(gone)
+                self.forget_events += 1
+                print(f"  🧹 [S29a] forgot {len(gone)} voxels of {self._forgot_blobs} solid blob(s) the map no longer sees"
+                      f" (total {self.forgotten_total})", flush=True)
         merged = np.union1d(cur, keep)
         self.remembered_only = int(len(merged) - len(cur))
         self._last_cur = cur                     # AHPPA-S13
         return self._decode(merged)
+
+    _N26 = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+
+    def _solid_gone(self, rem, cur, hits=None):
+        """AHPPA-S29a: codes of remembered-only voxels in wide, tall blobs detached from the live map."""
+        self._forgot_blobs = 0
+        if len(rem) == 0 or len(rem) > 60000:
+            return np.empty(0, np.int64)
+        keys = [tuple(k) for k in self._decode(rem).tolist()]
+        left = set(keys)
+        live = set(tuple(k) for k in self._decode(cur).tolist()) if len(cur) else set()
+        res = self.resolution
+        out = []
+        N = self._N26
+        while left:
+            seed = left.pop()
+            comp, stack = [seed], [seed]
+            while stack:
+                x, y, z = stack.pop()
+                for a, b, c in N:
+                    q = (x + a, y + b, z + c)
+                    if q in left:
+                        left.remove(q)
+                        comp.append(q)
+                        stack.append(q)
+            if len(comp) < 6:                                    # AHPPA-S29a3: small fragments
+                A = np.array(comp)
+                if ((A[:, 2].max() - A[:, 2].min() + 1) * res < 0.3 and hits is not None
+                        and max(hits.get(k, 99) for k in comp) <= self.FORGET_TINY_HITS):
+                    out.append(A)
+                    self._forgot_blobs += 1
+                continue
+            A = np.array(comp)
+            ext = (A.max(0) - A.min(0) + 1) * res
+            if max(ext[0], ext[1]) < self.FORGET_W or ext[2] < self.FORGET_H:
+                continue                                     # thin: post, bar, sill -> keep
+            det = []                                             # AHPPA-S29a2: per voxel
+            for x, y, z in comp:
+                if not any((x + a, y + b, z + c) in live for a, b, c in N):
+                    det.append((x, y, z))
+            if len(det) < 6:
+                continue                                     # all of it lies on something still mapped
+            out.append(np.array(det))
+            self._forgot_blobs += 1
+        if not out:
+            return np.empty(0, np.int64)
+        return np.unique(self._encode(np.concatenate(out).astype(np.int64)))
 
     def memory_only_mask(self):
         """AHPPA-S13: True for voxel_centers rows kept only by memory."""

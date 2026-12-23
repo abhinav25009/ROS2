@@ -40,6 +40,7 @@ def bare_nav():
     n.states = []
     n._set_state = lambda s: (n.states.append(s), setattr(n, 'state', s))
     n.cmds = []
+    n.gz_pos = None                     # used by _check_crash since Stage 28
     n._send_command = lambda c, param1=0.0, param2=0.0: n.cmds.append((c, param1, param2))
     return n
 
@@ -132,13 +133,14 @@ check('ignored before takeoff (INIT)', not n._check_crash() and not n.cmds)
 print('\n-- C6 occupancy memory --')
 q = OctoMap3DQuery(resolution=0.10)
 wall = np.array([[i, 0, 30] for i in range(50)], np.int64)
-post = np.array([[27, 20, 35]], np.int64)
+post = np.array([[27, 20, z] for z in range(30, 35)], np.int64)   # a 0.5 m post (S29a3 drops lone specks)
 noise = np.array([[5, 5, 5]], np.int64)
 k = q._apply_memory(np.vstack([wall, post]), 0.0)
 k = q._apply_memory(np.vstack([wall, post, noise]), 2.0)
 k = q._apply_memory(wall, 4.0)                 # post cleared by OctoMap
 ks = set(map(tuple, k.tolist()))
-check('post seen twice survives being cleared', (27, 20, 35) in ks, f'kept {q.remembered_only} by memory')
+check('post seen twice survives being cleared', (27, 20, 32) in ks, f'kept {q.remembered_only} by memory')
+check('a lone speck seen once is not kept (S29a3)', (5, 5, 5) not in ks)
 check('single-hit noise is not kept', (5, 5, 5) not in ks)
 k = q._apply_memory(wall, 63.0)
 check('post forgotten after the 60 s TTL', (27, 20, 35) not in set(map(tuple, k.tolist())))
@@ -213,7 +215,7 @@ class FakeAhppa:
     def __init__(self):
         self.reports = []
 
-    def report_stuck(self, x, y, hx, hy, source='fast'):
+    def report_stuck(self, x, y, hx, hy, source='fast', doubt=False):   # S30a: doubt keyword
         self.reports.append((x, y, hx, hy, source))
         return True
 
