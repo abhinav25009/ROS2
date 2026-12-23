@@ -40,3 +40,20 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: false
           tags: ahppa_nav:ci
+
+  sim:
+    name: simulator image (amd64) + ./ahppa test
+    runs-on: ubuntu-22.04
+    needs: unit
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: free disk space (the image is about 11 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+      - name: build docker/Dockerfile.sim (PX4 SITL, Gazebo Harmonic, ros_gz from source)
+        run: docker build -f docker/Dockerfile.sim -t ahppa_sim:ci .
+      - name: self-tests inside the image
+        run: docker run --rm ahppa_sim:ci bash -lc "./ahppa test"

@@ -12,19 +12,19 @@ ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1 \
 
 RUN echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-      curl gnupg lsb-release git tmux build-essential cmake python3-pip python3-numpy python3-scipy \
-      python3-colcon-common-extensions libegl1 libgl1-mesa-dri mesa-utils \
+      curl gnupg lsb-release git tmux build-essential cmake python3-pip python3-dev python3-numpy python3-scipy \
+      python3-colcon-common-extensions libegl1 libgl1-mesa-dri mesa-utils libopencv-dev \
     && curl -sSL https://packages.osrfoundation.org/gazebo.gpg -o /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] http://packages.osrfoundation.org/gazebo/ubuntu-stable jammy main" \
        > /etc/apt/sources.list.d/gazebo-stable.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-      gz-harmonic ros-humble-ros-gzharmonic ros-humble-octomap-server ros-humble-octomap-msgs \
+      gz-harmonic ros-humble-actuator-msgs ros-humble-gps-msgs ros-humble-image-transport ros-humble-vision-msgs ros-humble-rclcpp-components ros-humble-yaml-cpp-vendor ros-humble-trajectory-msgs libgflags-dev libgz-transport13-dev libgz-msgs10-dev libgz-sim8-dev libgz-math7-dev libgz-plugin2-dev libgz-utils2-dev ros-humble-octomap-server ros-humble-octomap-msgs \
       ros-humble-sensor-msgs-py ros-humble-tf2-ros ros-humble-nav-msgs ros-humble-visualization-msgs \
     && rm -rf /var/lib/apt/lists/*
 
 # Micro XRCE-DDS Agent (PX4 <-> ROS 2)
-RUN git clone --depth 1 -b v2.4.3 https://github.com/eProsima/Micro-XRCE-DDS-Agent.git /tmp/agent \
-    && cmake -S /tmp/agent -B /tmp/agent/build && make -C /tmp/agent/build -j"$(nproc)" install \
+RUN git clone --depth 1 -b v3.0.1 https://github.com/eProsima/Micro-XRCE-DDS-Agent.git /tmp/agent \
+    && cmake -S /tmp/agent -B /tmp/agent/build && make -C /tmp/agent/build -j"$(nproc)" && make -C /tmp/agent/build install \
     && ldconfig && rm -rf /tmp/agent
 
 # PX4-Autopilot at the commit every reported result used

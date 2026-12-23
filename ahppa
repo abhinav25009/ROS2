@@ -5,16 +5,22 @@
 #   ./ahppa setup [--deps]          one-time: check/install dependencies, install the drone models
 #                                   into PX4, build PX4 SITL and px4_msgs  (--deps: also apt installs; needs sudo)
 #   ./ahppa check                   show what is installed and what is missing
-#   ./ahppa fly VARIANT [WORLD [X Y Z]] [--people]
+#   ./ahppa fly VARIANT [WORLD [X Y Z]] [OPTIONS]
 #                                   one hardware-mode flight (no GPS, drifting VIO) to goal X Y Z
 #                                   default WORLD glass_test, goal 8.0 0.0 1.8
-#   ./ahppa tower3 VARIANT [--people]
+#   ./ahppa tower3 VARIANT [OPTIONS]
 #                                   the three-floor building: outside -> lobby -> top-floor pad
 #   ./ahppa stop                    stop every simulation process this tool started
 #   ./ahppa test                    planner self-tests (no simulator needed)
 #   ./ahppa env                     print the paths in use
 #
 # VARIANT: v2 | bumper | v31 | sonar | dv   (see README: "Variants")
+# OPTIONS: --people        people layer (simulated person detector)
+#          --depth-people  people layer fed by the depth-camera person detector (Stage 30, experimental)
+#          --voxel         3D grid planner with 3D contact memory (Stage 30)
+#          --battery       low-battery return home and landing (Stage 29)
+#          --anchor        re-align contact walls to the live depth cloud (Stage 29)
+#          --loop          loop closure: correct drift by matching the scan to places seen before (Stage 30, experimental)
 # Logs: $AHPPA_LOGS/<date_time>/ (nav.log, pose.csv, px4.log, ...); $AHPPA_LOGS/latest links the newest.
 set -u
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/ahppa_env.sh"
@@ -33,6 +39,18 @@ variant_env() {   # the exact settings of the reported variants (Stage 27)
 }
 PEOPLE_ENV="AHPPA_PEOPLE=1 AHPPA_PEOPLE_CLEAR_Z=1.4 AHPPA_NOPATH_FRESH=1 AHPPA_RETRY_WINDOW_S=120"
 
+opt_env() {      # Stage 29-30 options -> settings
+  case "$1" in
+    --people)       echo "$PEOPLE_ENV" ;;
+    --depth-people) echo "$PEOPLE_ENV AHPPA_PEOPLE_DET=depth AHPPA_FLOORS=${AHPPA_FLOORS:-$([ "${2:-}" = tower3 ] && echo 0,3.2,6.4 || echo 0)}" ;;
+    --voxel)        echo "AHPPA_VOXEL=1" ;;
+    --battery)      echo "AHPPA_BATTERY_RTL=1" ;;
+    --anchor)       echo "AHPPA_ANCHOR=1" ;;
+    --loop)         echo "AHPPA_LOOP=1" ;;
+    *) echo "unknown option '$1' (--people --depth-people --voxel --battery --anchor --loop)" >&2; return 1 ;;
+  esac
+}
+
 need_built() {
   local ok=1
   [ -x "$PX4_DIR/build/px4_sitl_default/bin/px4" ] || { echo "PX4 SITL is not built in $PX4_DIR - run: ./ahppa setup" >&2; ok=0; }
@@ -48,12 +66,12 @@ case "$cmd" in
   env)
     for v in AHPPA_HOME PX4_DIR AHPPA_LOGS ROS_SETUP PX4_MSGS_SETUP GZ_SETUP; do printf '%-15s %s\n' "$v" "${!v:-(none)}"; done ;;
   test)
-    set +u; . "$ROS_SETUP"; set -u; cd "$AHPPA_HOME/planners"
-    rc=0; for t in ahppa/selftest_v3.py ahppa/selftest_portfolio.py; do r=$(python3 -W ignore "$t" 2>/dev/null | grep -E "ALL PASS|FAIL" | tail -1); echo "$t: ${r:-FAILED}"; case "$r" in *"ALL PASS"*) ;; *) rc=1 ;; esac; done; exit $rc ;;
+    set +u; . "$ROS_SETUP"; [ -n "$PX4_MSGS_SETUP" ] && . "$PX4_MSGS_SETUP"; set -u; cd "$AHPPA_HOME/planners"
+    rc=0; for t in ahppa/selftest_v3.py ahppa/selftest_portfolio.py ahppa/selftest_s30.py selftest_flight_safety.py; do r=$(python3 -W ignore "$t" 2>/dev/null | grep -E "ALL PASS|FAIL" | tail -1); echo "$t: ${r:-FAILED}"; case "$r" in *"ALL PASS"*) ;; *) rc=1 ;; esac; done; exit $rc ;;
   fly)
     V=${1:?variant}; shift; W=glass_test; G="8.0 0.0 1.8"; E=""
     pos=()
-    for a in "$@"; do case "$a" in --people) E="$PEOPLE_ENV" ;; *) pos+=("$a") ;; esac; done
+    for a in "$@"; do case "$a" in --*) E="$E $(opt_env "$a")" || exit 1 ;; *) pos+=("$a") ;; esac; done
     [ ${#pos[@]} -ge 1 ] && W=${pos[0]}
     [ ${#pos[@]} -ge 4 ] && G="${pos[1]} ${pos[2]} ${pos[3]}"
     need_built || exit 1
@@ -61,7 +79,7 @@ case "$cmd" in
     exec bash "$AHPPA_FLIGHT/hw_flight.sh" "AHPPA-$V" "$ENVS" $G "${AHPPA_TIMEOUT:-600}" ;;
   tower3)
     V=${1:?variant}; shift; E=""
-    for a in "$@"; do [ "$a" = --people ] && E="$PEOPLE_ENV"; done
+    for a in "$@"; do E="$E $(opt_env "$a" tower3)" || exit 1; done
     need_built || exit 1
     ENVS="$(variant_env "$V") $E" || exit 1
     exec bash "$AHPPA_FLIGHT/tower3_flight.sh" "T3-$V" "$ENVS" "${AHPPA_TIMEOUT:-1500}" ;;
@@ -70,6 +88,6 @@ case "$cmd" in
     for p in $(pgrep -f "tower3_flight.sh|ov_flight_t3.sh|hw_flight.sh|fly2.sh|dyn_driver.py"); do [ "$p" != $$ ] && kill "$p" 2>/dev/null; done
     setsid bash "$AHPPA_FLIGHT/stop.sh" >/dev/null 2>&1 < /dev/null
     sleep 3; echo "left: $(pgrep -fc 'gz sim|bin/px4|dyn_driver') simulation processes" ;;
-  help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "unknown command '$cmd' - see ./ahppa help" >&2; exit 1 ;;
 esac

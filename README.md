@@ -17,7 +17,9 @@ Clone anywhere and run; no paths to edit. Details, Docker and all options: [docs
 ./ahppa test           # planner self-tests
 ./ahppa fly v31        # one flight in the glass test room
 ./ahppa tower3 dv --people   # three-floor building with walking people
+./ahppa fly v31 --voxel          # with the 3D planner
 ```
+All options (`--people`, `--depth-people`, `--voxel`, `--loop`, `--battery`): [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 ---
 
@@ -166,7 +168,7 @@ The hardcoded scan waypoints from Phase 2 worked for known environments but coul
 | **ROS 2** | Humble Hawksbill | Robotics middleware |
 | **PX4 Autopilot** | v1.14 (SITL) | Flight controller firmware |
 | **Gazebo** | Garden v7.9.0 | 3D physics simulator |
-| **Micro-XRCE-DDS** | v2.4.x | PX4 ↔ ROS 2 bridge |
+| **Micro-XRCE-DDS** | v3.0.1 | PX4 ↔ ROS 2 bridge |
 | **OctoMap** | v1.9.8 | 3D occupancy mapping |
 | **PCL-ROS** | v2.4.5 | Point cloud processing |
 | **Python** | 3.10 + NumPy | ROS 2 node scripting |

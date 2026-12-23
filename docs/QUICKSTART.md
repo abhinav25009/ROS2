@@ -33,10 +33,10 @@ Logs appear in `./flight_logs` on the host.
 
 | Command | What it does |
 |---|---|
-| `./ahppa fly VARIANT [WORLD [X Y Z]] [--people]` | one flight (no GPS, drifting VIO) to a goal; default world `glass_test`, goal (8, 0, 1.8) |
-| `./ahppa tower3 VARIANT [--people]` | the three-floor building: outside, lobby, then the top-floor pad |
+| `./ahppa fly VARIANT [WORLD [X Y Z]] [OPTIONS]` | one flight (no GPS, drifting VIO) to a goal; default world `glass_test`, goal (8, 0, 1.8) |
+| `./ahppa tower3 VARIANT [OPTIONS]` | the three-floor building: outside, lobby, then the top-floor pad |
 | `./ahppa stop` | stop every simulation process |
-| `./ahppa test` | planner self-tests |
+| `./ahppa test` | self-tests (planner, Stage 29-30 modules, flight safety); no simulator needed |
 | `./ahppa check` / `./ahppa env` | what is installed / which paths are in use |
 
 Environment knobs: `AHPPA_TIMEOUT` (seconds per goal), `AHPPA_SEED`, `GZ_EGL=1 GZ_SOFT=1`
@@ -54,6 +54,25 @@ Environment knobs: `AHPPA_TIMEOUT` (seconds per goal), `AHPPA_SEED`, `GZ_EGL=1 G
 
 `--people` adds the people-aware layer (Stage 28): a simulated person/robot detector, keep-out
 round predicted positions, no flying over heads, and a step-aside reflex.
+
+## Options (combine freely)
+
+| Option | What it adds |
+|---|---|
+| `--people` | people-aware layer with a simulated person/robot detector: keep-out round predicted positions, step aside, wait for gaps away from walking lanes, timed crossing of a pacing walker, and (after 30 s of waiting) another route or floor |
+| `--depth-people` | the same layer fed by a person detector on the drone's own depth cameras (moving, person-sized blobs) instead of the simulated detector. **Experimental:** on a drifting map it mistakes static objects for people (Stage 30: 8.7 % precision) |
+| `--voxel` | 3D grid planner (layers every 0.3 m, climbing while moving) with 3D contact memory. Better under low or hanging obstacles and at windows; worse than the default in multi-room buildings |
+| `--loop` | loop closure: the live scan is matched to places seen before and the drift correction is fed to the odometry; the region mapped while drifting is re-mapped. **Experimental:** in Stage 30 flights its matches were mostly false and made drift worse; a strict gate now rejects such matches, so it rarely corrects anything |
+| `--battery` | low-battery return home and landing |
+| `--anchor` | re-align contact walls to the live depth cloud (helps little; see the report) |
+
+Always on since Stages 29-30: forgetting moving obstacles in the voxel map, deleting a wall the drone flies
+through, slowing near walls, a narrower margin (0.45 m) for doorways of 1.2-1.3 m when nothing else fits, and
+expiring contacts that look like stalls rather than impacts unless a second contact confirms them.
+
+A real glass detector can feed detect-then-verify: run with `AHPPA_DV=1 AHPPA_DV_SOURCE=topic` and publish
+`std_msgs/Float32MultiArray` `[x0, y0, x1, y1, z0, z1]` per pane on `/ahppa/glass_proposals`
+(`scripts/glass_proposals_replay.py` publishes a world's panes in that format).
 
 ## Paths you can override
 
@@ -73,4 +92,4 @@ Gazebo Fuel and are downloaded on first use.
 ## Pinned versions (all reported results)
 
 PX4-Autopilot `ff80586b5d` (v1.18.0-alpha1), `px4_msgs` `release/1.18`, Gazebo Harmonic 8,
-ROS 2 Humble, Micro XRCE-DDS Agent v2.4.3, Ubuntu 22.04 (tested on arm64).
+ROS 2 Humble, Micro XRCE-DDS Agent v3.0.1, Ubuntu 22.04 (tested on arm64).
